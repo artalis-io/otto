@@ -410,19 +410,13 @@ ARStatus sg_route_construct_tw_sorted(SGContext *ctx, SGRouteSolution *sol) {
                                                    &route_distance)) {
             continue;
         }
-        if (pickup_pos != UINT32_MAX && delivery_pos != UINT32_MAX) {
-            if (sg_route_apply_pd_insertion(ctx, sol, request_id, vehicle_id,
+        /* Ranked positions may carry the new-trip flag; apply them through
+           the one function that strips it and marks the trip. */
+        if (sg_route_apply_ranked_insertion(ctx, sol, request_id, vehicle_id, pos,
                                             pickup_pos, delivery_pos,
                                             route_distance) != AR_STATUS_OK) {
-                free(order);
-                return AR_STATUS_ERROR;
-            }
-        } else {
-            if (sg_route_apply_insertion(ctx, sol, request_id, vehicle_id, pos,
-                                         route_distance) != AR_STATUS_OK) {
-                free(order);
-                return AR_STATUS_ERROR;
-            }
+            free(order);
+            return AR_STATUS_ERROR;
         }
     }
 

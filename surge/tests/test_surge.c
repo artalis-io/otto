@@ -18780,6 +18780,42 @@ static void test_shared_drop_random_replay(void) {
     assert(drops_seen > 50);   /* the rule was actually exercised */
 }
 
+/* Regression: the time-window-sorted construction applied a ranked position
+   with the new-trip flag still set (an out-of-range index), so plain
+   multi-trip instances failed with SG_STATUS_ERROR. */
+static void test_tw_sorted_construction_new_trip(void) {
+    uint64_t seeds[2] = {21, 45};
+    int k;
+    for (k = 0; k < 2; k++) {
+        uint64_t seed = seeds[k];
+        uint32_t L = 3 + (uint32_t)(seed % 4), i, j, n = 6 + (uint32_t)(seed % 8);
+        double dur[49];
+        SGContext *ctx;
+        uint32_t v;
+        for (i = 0; i < L; i++)
+            for (j = 0; j < L; j++)
+                dur[i * L + j] = (i == j) ? 0.0 : 300.0 + (double)(((i + j) * 7919 + seed * 31) % 1200);
+        ctx = sd_make_ctx(L, dur, 400, seed);
+        v = sd_add_vehicle(ctx, 0, 40000, 3.0, 1, 600);
+        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
+        v = sd_add_vehicle(ctx, 1800, 40000, 4.0, 1, 600);
+        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
+        v = sd_add_vehicle(ctx, 0, 40000, 3.0, 0, 0);
+        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
+        for (i = 0; i < n; i++) {
+            uint32_t loc = 1 + (uint32_t)((i * 5 + seed) % (L - 1));
+            int shared = (seed % 3 == 0) && (loc % 2) == 1;
+            int32_t svc = shared ? 900 : 300 + (int32_t)((i * 131) % 1500);
+            int32_t early = (int32_t)((seed * 53 + i * 2777) % 25000);
+            int32_t late = early + 1200 + (int32_t)((i * 3331 + seed) % 6000);
+            sd_add_delivery(ctx, loc, early, late, svc, 0);
+        }
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        sd_replay_and_check(ctx, dur, L, 600);
+        sg_free(ctx);
+    }
+}
+
 int main(void) {
     printf("surge test suite\n");
     printf("================\n");
@@ -18970,6 +19006,7 @@ int main(void) {
     RUN_TEST(test_shared_drop_off_is_identity);
     RUN_TEST(test_shared_drop_cached_eval_agrees);
     RUN_TEST(test_shared_drop_random_replay);
+    RUN_TEST(test_tw_sorted_construction_new_trip);
 
     /* Per-operator telemetry */
     RUN_TEST(test_operator_telemetry_basic);
@@ -19394,9 +19431,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 490);
+    assert(tests_run == 491);
 #else
-    assert(tests_run == 466);
+    assert(tests_run == 467);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

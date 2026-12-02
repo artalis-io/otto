@@ -4607,3 +4607,14 @@ can only overstate time.
 The insertion work-delta (`max_total_work`) ignores how an insertion changes
 the *setup-class* time into the next stop; that pre-existing gap is left as is
 so models without groups are unaffected.
+
+## Fix: time-window-sorted construction applied flagged positions
+
+`sg_route_construct_tw_sorted` applied ranked insertion positions with
+`SG_NEW_TRIP_BIT` still set, an out-of-range index, so the method failed on
+multi-trip instances. As a later construction method the failure was silently
+discarded; as the first it made `sg_solve` return SG_STATUS_ERROR. All ranked
+positions are now applied through `sg_route_apply_ranked_insertion()`.
+Regression test `test_tw_sorted_construction_new_trip`. This changes results
+on multi-trip instances (the method now competes); on ten real Gyermelyi days
+at a fixed iteration budget unserved orders went 36 → 30 and distance −0.8 %.

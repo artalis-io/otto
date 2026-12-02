@@ -851,38 +851,48 @@ static ARStatus sg_repair_fill_regret_linear(SGContext *ctx, SGRouteSolution *so
     return AR_STATUS_OK;
 }
 
-/* Apply insertion from a cached regret entry (strips SG_NEW_TRIP_BIT, marks new trip). */
-static ARStatus sg_repair_apply_cached(SGContext *ctx, SGRouteSolution *sol,
-                                        uint32_t req, const SGRegretEntry *entry) {
+/* Apply one result of sg_route_rank_insertions_for_request: strips
+   SG_NEW_TRIP_BIT from the positions and, when it was set, marks the request
+   as starting a new trip. Every caller that applies a ranked position must go
+   through here; applying the raw position inserts at an out-of-range index. */
+ARStatus sg_route_apply_ranked_insertion(SGContext *ctx, SGRouteSolution *sol,
+                                         uint32_t req, uint32_t vehicle_id,
+                                         uint32_t pos, uint32_t pickup_pos,
+                                         uint32_t delivery_pos, double route_distance) {
     int is_new_trip = 0;
-    if (entry->pickup_pos != UINT32_MAX && entry->delivery_pos != UINT32_MAX) {
-        uint32_t pp = entry->pickup_pos;
-        uint32_t dp = entry->delivery_pos;
-        if (pp & SG_NEW_TRIP_BIT) {
+    if (pickup_pos != UINT32_MAX && delivery_pos != UINT32_MAX) {
+        if (pickup_pos & SG_NEW_TRIP_BIT) {
             is_new_trip = 1;
-            pp &= ~SG_NEW_TRIP_BIT;
-            dp &= ~SG_NEW_TRIP_BIT;
+            pickup_pos &= ~SG_NEW_TRIP_BIT;
+            delivery_pos &= ~SG_NEW_TRIP_BIT;
         }
-        if (sg_route_apply_pd_insertion(ctx, sol, req, entry->vehicle_id,
-                                         pp, dp,
-                                         entry->route_distance) != AR_STATUS_OK) {
+        if (sg_route_apply_pd_insertion(ctx, sol, req, vehicle_id,
+                                         pickup_pos, delivery_pos,
+                                         route_distance) != AR_STATUS_OK) {
             return AR_STATUS_ERROR;
         }
     } else {
-        uint32_t p = entry->pos;
-        if (p & SG_NEW_TRIP_BIT) {
+        if (pos & SG_NEW_TRIP_BIT) {
             is_new_trip = 1;
-            p &= ~SG_NEW_TRIP_BIT;
+            pos &= ~SG_NEW_TRIP_BIT;
         }
-        if (sg_route_apply_insertion(ctx, sol, req, entry->vehicle_id, p,
-                                      entry->route_distance) != AR_STATUS_OK) {
+        if (sg_route_apply_insertion(ctx, sol, req, vehicle_id, pos,
+                                      route_distance) != AR_STATUS_OK) {
             return AR_STATUS_ERROR;
         }
     }
     if (is_new_trip) {
-        sg_route_mark_new_trip(ctx, sol, req, entry->vehicle_id);
+        sg_route_mark_new_trip(ctx, sol, req, vehicle_id);
     }
     return AR_STATUS_OK;
+}
+
+/* Apply insertion from a cached regret entry. */
+static ARStatus sg_repair_apply_cached(SGContext *ctx, SGRouteSolution *sol,
+                                        uint32_t req, const SGRegretEntry *entry) {
+    return sg_route_apply_ranked_insertion(ctx, sol, req, entry->vehicle_id, entry->pos,
+                                           entry->pickup_pos, entry->delivery_pos,
+                                           entry->route_distance);
 }
 
 /* O(N log N) lazy heap repair.

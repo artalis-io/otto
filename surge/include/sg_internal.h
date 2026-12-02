@@ -1179,6 +1179,10 @@ static inline double sg_cap_dim_excess(double pmin, double pmax, double cap,
 double sg_cap_trip_excess(const SGContext *ctx, uint32_t vehicle_id,
                           const double *load_profile,
                           uint32_t lo, uint32_t hi, int is_first_trip);
+ARStatus sg_route_apply_ranked_insertion(SGContext *ctx, SGRouteSolution *sol,
+                                         uint32_t req, uint32_t vehicle_id,
+                                         uint32_t pos, uint32_t pickup_pos,
+                                         uint32_t delivery_pos, double route_distance);
 int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *sol,
                                    uint32_t request_id, uint32_t vehicle_id,
                                    uint32_t pos, double *score_out,
