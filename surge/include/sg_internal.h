@@ -413,6 +413,7 @@ typedef struct {
     uint8_t has_soft_time_window;
     uint8_t num_time_windows;       /* 0 = single TW via tw_early/tw_late; >=2 = disjunct */
     SGTimeWindow *time_windows;     /* NULL when num_time_windows <= 1; sorted array when >=2 */
+    uint32_t service_group;         /* 0 = none. Shared drop: see sg_shared_drop_credit() */
 } SGTaskRecord;
 
 typedef struct {
@@ -484,6 +485,9 @@ struct SGContext {
     /* Sequence-dependent setup times */
     uint32_t num_setup_classes;         /* 0 = disabled */
     double *setup_time_matrix;          /* [num_setup_classes * num_setup_classes], seconds */
+
+    /* Shared drops: 1 when any task has a nonzero service_group */
+    uint8_t has_service_groups;
 
     /* Per-operator telemetry (populated after solve) */
     SGOperatorStats *destroy_op_stats;
@@ -960,11 +964,11 @@ static inline uint32_t sg_frozen_designated_vehicle(const SGContext *ctx, uint32
     return ctx->frozen_vehicle_map[request_id];
 }
 
-/* Returns setup time (seconds) for transition between two consecutive stops.
+/* Setup-class time (seconds) between two consecutive stops.
    prev_request_id = UINT32_MAX means depot → no setup class → 0. */
-static inline double sg_setup_time_between(const SGContext *ctx,
-                                            uint32_t prev_request_id,
-                                            uint32_t cur_request_id) {
+static inline double sg_setup_class_time_between(const SGContext *ctx,
+                                                 uint32_t prev_request_id,
+                                                 uint32_t cur_request_id) {
     uint32_t pc, cc;
     if (ctx->num_setup_classes == 0) return 0.0;
     pc = (prev_request_id < ctx->num_requests)
@@ -973,6 +977,54 @@ static inline double sg_setup_time_between(const SGContext *ctx,
          ? ctx->requests[cur_request_id].setup_class_id : 0;
     if (pc == 0 || cc == 0) return 0.0;
     return ctx->setup_time_matrix[(size_t)(pc - 1) * ctx->num_setup_classes + (cc - 1)];
+}
+
+/* Shared drop. Consecutive stops of one trip whose delivery tasks carry the
+   same nonzero service_group are ONE drop: the unloading time is charged once,
+   after the last of them, and every member's service start is the drop's
+   arrival (or later if its own window opens later), checked against its own
+   window. sg_validate_model() guarantees that members share one location and
+   one service_seconds, are delivery-only, and that setup classes and break
+   policies are absent, so the previous member's service_seconds is exactly
+   what the link must give back.
+
+   Internally every stop keeps depart = service_start + service_seconds; the
+   link to a following member of the same drop carries -service_seconds. That
+   keeps every evaluator that adds "depart + travel + link" exact without
+   knowing about drops. Reported times are corrected in one place,
+   sg_solution_get_route_stop(). Trip boundaries reset the chain (callers pass
+   UINT32_MAX or skip the link), so no credit ever crosses a reload. */
+static inline double sg_shared_drop_credit(const SGContext *ctx,
+                                           uint32_t prev_request_id,
+                                           uint32_t cur_request_id) {
+    const SGRequestRecord *pr, *cr;
+    const SGTaskRecord *pt, *ct;
+    if (!ctx->has_service_groups) return 0.0;
+    if (prev_request_id >= ctx->num_requests || cur_request_id >= ctx->num_requests) return 0.0;
+    if (prev_request_id == cur_request_id) return 0.0;
+    pr = &ctx->requests[prev_request_id];
+    cr = &ctx->requests[cur_request_id];
+    if (pr->kind != SG_REQUEST_KIND_DELIVERY_ONLY || cr->kind != SG_REQUEST_KIND_DELIVERY_ONLY) return 0.0;
+    if (!pr->has_delivery_task || !cr->has_delivery_task) return 0.0;
+    pt = &ctx->tasks[pr->delivery_task_id];
+    ct = &ctx->tasks[cr->delivery_task_id];
+    if (pt->service_group == 0 || pt->service_group != ct->service_group) return 0.0;
+    /* Defence in depth for paths that skip sg_validate_model (sg_validate_plan):
+       a malformed group earns no credit, which can only overstate time. */
+    if (pt->location_id != ct->location_id || pt->service_seconds != ct->service_seconds) return 0.0;
+    return (double)pt->service_seconds;
+}
+
+/* Time added on the link between two consecutive stops of one trip, on top of
+   travel: setup-class time minus the shared-drop credit. Every timing path
+   calls this, so the shared-drop rule lives here only. Negative only for a
+   shared drop, where the previous stop's depart already includes the same
+   service_seconds, so depart + link never moves before that stop's start. */
+static inline double sg_setup_time_between(const SGContext *ctx,
+                                            uint32_t prev_request_id,
+                                            uint32_t cur_request_id) {
+    return sg_setup_class_time_between(ctx, prev_request_id, cur_request_id)
+         - sg_shared_drop_credit(ctx, prev_request_id, cur_request_id);
 }
 
 /* Tune parameter accessors: return tuned value if set, else default */

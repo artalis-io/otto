@@ -1020,6 +1020,16 @@ static int build_tasks(SGContext *ctx, const ShJsonValue *tasks_arr) {
             }
         }
 
+        /* Shared drop group (0 = none); see sg_task_set_service_group */
+        v = sh_json_get(t, "service_group");
+        if (v) {
+            double g = sh_json_as_double(v, -1.0);
+            if (!(g >= 0.0 && g <= 4294967295.0 && g == floor(g)) ||
+                sg_task_set_service_group(ctx, id, (uint32_t)g) != SG_STATUS_OK) {
+                return -1;
+            }
+        }
+
         v = sh_json_get(t, "demand");
         if (v && sh_json_type(v) == SH_JSON_ARRAY) {
             size_t dim = sh_json_array_len(v);

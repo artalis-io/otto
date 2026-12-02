@@ -186,7 +186,9 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
         start = sg_task_snap_forward(task, time_cursor + setup);
         stop->service_start = start;
         stop->depart = start + (double)task->service_seconds;
-        waiting += start - stop->arrival;
+        /* A shared drop's negative link is unloading given back, not waiting:
+           the truck reached this member when the previous one started. */
+        waiting += start - (stop->arrival + (setup < 0.0 ? setup : 0.0));
 
         work_since_break += (double)task->service_seconds;
         total_work += (double)task->service_seconds;
@@ -1608,6 +1610,20 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
                 new_work_delta += sg_travel_dur(ctx, last_new_loc, next_loc, vehicle_id, 0.0);
                 if (!(vehicle->open_start && pos == 0)) {
                     new_work_delta -= sg_travel_dur(ctx, prev_loc, next_loc, vehicle_id, 0.0);
+                }
+                /* A shared drop changes the link into the next stop when the
+                   insertion splits it (credit lost) or extends it (credit
+                   gained). Only the drop credit is accounted here, so models
+                   without service groups behave exactly as before. A trip
+                   start carries no link. */
+                if (!stops[next_stop_idx].trip_start) {
+                    uint32_t next_req = stops[next_stop_idx].request_id;
+                    new_work_delta -= sg_shared_drop_credit(ctx,
+                        new_stops[new_stop_count - 1].request_id, next_req);
+                    if (prev_stop_idx != UINT32_MAX) {
+                        new_work_delta += sg_shared_drop_credit(ctx,
+                            stops[prev_stop_idx].request_id, next_req);
+                    }
                 }
             } else if (!vehicle->open_end) {
                 new_work_delta += sg_travel_dur(ctx, last_new_loc, vehicle->end_location_id, vehicle_id, 0.0);

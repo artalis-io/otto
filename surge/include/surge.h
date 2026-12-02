@@ -82,6 +82,10 @@ SGStatus sg_vehicle_set_initial_load(SGContext *ctx, uint32_t vehicle_id,
 SGStatus sg_task_set_location(SGContext *ctx, uint32_t task_id, double x, double y);
 SGStatus sg_task_set_time_window(SGContext *ctx, uint32_t task_id, int32_t early, int32_t late);
 SGStatus sg_task_set_service_seconds(SGContext *ctx, uint32_t task_id, int32_t service_seconds);
+/* Shared drop: consecutive stops of one trip with the same nonzero group are
+   charged service_seconds once (after the last of them). 0 clears. Members must
+   share location and service_seconds and be delivery-only (sg_validate_model). */
+SGStatus sg_task_set_service_group(SGContext *ctx, uint32_t task_id, uint32_t service_group);
 SGStatus sg_task_set_demand(SGContext *ctx, uint32_t task_id, const double *demand,
                             uint32_t demand_count);
 

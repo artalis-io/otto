@@ -313,6 +313,7 @@ void sg_free(SGContext *ctx) {
     sg_task_records_free(ctx->tasks, ctx->num_tasks);
     ctx->tasks = NULL;
     ctx->num_tasks = 0;
+    ctx->has_service_groups = 0;
 
     sg_zone_matrix_clear(ctx);
 
@@ -1059,6 +1060,23 @@ SGStatus sg_task_set_service_seconds(SGContext *ctx, uint32_t task_id, int32_t s
     return SG_STATUS_OK;
 }
 
+SGStatus sg_task_set_service_group(SGContext *ctx, uint32_t task_id, uint32_t service_group) {
+    uint32_t i;
+
+    if (!ctx || task_id >= ctx->num_tasks) {
+        return SG_STATUS_INVALID_ARG;
+    }
+    ctx->tasks[task_id].service_group = service_group;
+    ctx->has_service_groups = 0;
+    for (i = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].service_group != 0) {
+            ctx->has_service_groups = 1;
+            break;
+        }
+    }
+    return SG_STATUS_OK;
+}
+
 SGStatus sg_task_set_demand(SGContext *ctx, uint32_t task_id, const double *demand,
                             uint32_t demand_count) {
     SGTaskRecord *task;
@@ -1245,6 +1263,62 @@ SGStatus sg_clear_zone_distance_matrix(SGContext *ctx) {
     }
 
     sg_zone_matrix_clear(ctx);
+    return SG_STATUS_OK;
+}
+
+/* Shared drops (sg_shared_drop_credit) are exact only under the conditions
+   below; anything else is refused rather than approximated. */
+static SGStatus sg_validate_service_groups(SGContext *ctx) {
+    uint32_t i, j, v;
+
+    if (!ctx->has_service_groups) {
+        return SG_STATUS_OK;
+    }
+    if (ctx->num_setup_classes > 0) {
+        sg_set_error(ctx, "service groups cannot be combined with setup classes");
+        return SG_STATUS_INFEASIBLE;
+    }
+    if (ctx->travel_callback || ctx->has_travel_time_brackets || ctx->has_travel_profiles ||
+        ctx->global_speed_profile_id > 0 || !ctx->travel_duration_matrix) {
+        sg_set_error(ctx, "service groups require a plain travel duration matrix");
+        return SG_STATUS_INFEASIBLE;
+    }
+    for (v = 0; v < ctx->num_vehicles; v++) {
+        if (ctx->vehicles[v].has_break_policy) {
+            sg_set_error(ctx, "service groups cannot be combined with break policies (vehicle %u)", v);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_requests; i++) {
+        const SGRequestRecord *r = &ctx->requests[i];
+        if (r->kind == SG_REQUEST_KIND_PICKUP_DELIVERY &&
+            ((r->has_pickup_task && ctx->tasks[r->pickup_task_id].service_group != 0) ||
+             (r->has_delivery_task && ctx->tasks[r->delivery_task_id].service_group != 0))) {
+            sg_set_error(ctx, "request %u: service groups apply to delivery-only requests", i);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_tasks; i++) {
+        const SGTaskRecord *a = &ctx->tasks[i];
+        if (a->service_group == 0) continue;
+        if (a->location_id >= ctx->num_locations ||
+            ctx->travel_duration_matrix[(size_t)a->location_id * ctx->num_locations + a->location_id] != 0.0) {
+            sg_set_error(ctx, "task %u: service group location needs zero self travel", i);
+            return SG_STATUS_INFEASIBLE;
+        }
+        for (j = i + 1; j < ctx->num_tasks; j++) {
+            const SGTaskRecord *b = &ctx->tasks[j];
+            if (b->service_group != a->service_group) continue;
+            if (b->location_id != a->location_id) {
+                sg_set_error(ctx, "tasks %u and %u: service group %u spans locations", i, j, a->service_group);
+                return SG_STATUS_INFEASIBLE;
+            }
+            if (b->service_seconds != a->service_seconds) {
+                sg_set_error(ctx, "tasks %u and %u: service group %u has differing service_seconds", i, j, a->service_group);
+                return SG_STATUS_INFEASIBLE;
+            }
+        }
+    }
     return SG_STATUS_OK;
 }
 
@@ -1534,6 +1608,10 @@ SGStatus sg_validate_model(SGContext *ctx) {
                 }
             }
         }
+    }
+
+    if (sg_validate_service_groups(ctx) != SG_STATUS_OK) {
+        return SG_STATUS_INFEASIBLE;
     }
 
     return SG_STATUS_OK;
@@ -3030,6 +3108,21 @@ SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
     stop_out->arrival = s->arrival;
     stop_out->service_start = s->service_start;
     stop_out->departure = s->depart;
+    /* Shared drop: internally every member departs after its own unloading and
+       the link to the next member gives it back (sg_shared_drop_credit). Report
+       the physical schedule instead: a member followed by another member of the
+       same drop leaves when its unloading starts (the drop is unloaded once,
+       after the last member), and that next member is reached at the same
+       moment. Trip starts break the chain, as in every timing pass. */
+    if (ctx->has_service_groups) {
+        uint32_t stop_len = ctx->final_solution->route_stop_lengths[vid];
+        if (stop_index > 0 && !s->trip_start) {
+            stop_out->arrival -= sg_shared_drop_credit(ctx, stops[stop_index - 1U].request_id, s->request_id);
+        }
+        if (stop_index + 1U < stop_len && !stops[stop_index + 1U].trip_start) {
+            stop_out->departure -= sg_shared_drop_credit(ctx, s->request_id, stops[stop_index + 1U].request_id);
+        }
+    }
     /* Compute trip_index by counting trip_start flags up to this stop */
     {
         uint32_t trip_idx = 0;

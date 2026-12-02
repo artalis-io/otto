@@ -4556,3 +4556,54 @@ Nothing in the 3.0.1 / 3.1.0 / 3.1.1 changelogs names
 [keel#262](https://github.com/artalis-io/keel/issues/262), so the fix was
 incidental rather than announced -- most likely the PAL socket-runtime seam
 added in 3.1.0. Worth knowing if the symptom ever returns.
+
+## Shared drops (`service_group`) — implemented 2026-12
+
+**Need:** a customer (Gyermelyi, decision D08) unloads several order rows
+delivered together at one address *once*: the service time is per drop, not
+per row. Charging per row overstated a ten-day plan by ~73 hours.
+
+**Rule.** Tasks carry an optional `service_group` (0 = none). Consecutive stops
+of one trip whose delivery tasks share a nonzero group form one drop: the next
+member is reached when the previous one starts unloading, and the drop's
+`service_seconds` is paid once, after its last member. Every member keeps its
+own window, checked at its own service start. A reload (trip start) ends a
+drop; a stop of another group in between ends it too. Splitting a group over
+vehicles or trips pays each visit in full.
+
+**Mechanism.** One function, `sg_shared_drop_credit()` (sg_internal.h), folded
+into `sg_setup_time_between()`, which every timing path already calls for the
+link between consecutive stops of a trip. Internally each stop keeps
+`depart = service_start + service_seconds`; the link to a following member
+carries `-service_seconds`, so every evaluator that computes
+`depart + travel + link` (forward passes, backward latest-start pass, cached
+insertion, concat segments) stays exact without knowing about drops. Reported
+times are corrected in one place, `sg_solution_get_route_stop()`: a member
+followed by another leaves when it starts unloading, and the next is reached at
+that moment. Waiting excludes the credit. The insertion work-delta now also
+accounts for a drop credit gained or lost on the link into the next stop
+(drop credit only; setup-class behaviour is unchanged, see Known limits).
+
+**Refused, not approximated** (`sg_validate_model`): members on different
+locations or with different `service_seconds`; groups on pickup-delivery
+requests; groups together with setup classes, break policies, travel
+callbacks, time brackets, travel or speed profiles; nonzero self-travel at a
+group location. JSON rejects negative or fractional ids. The credit function
+also re-checks location and service equality, so a path that skips model
+validation (`sg_validate_plan`) can only overstate time.
+
+**Tests** (`test_surge.c`, `test_shared_drop_*`): charged once (and the same
+model without the group cannot fit the shift); member windows; reload breaks
+the chain; validation; groups of 0 are identity; cached vs full insertion
+agreement at every position over 40 instances; 60 randomised solves replayed
+by an independent reference. Mutations (no credit, no report correction,
+credit across a reload in the report or in the timing pass) each fail a test.
+Real data: ten Gyermelyi days give byte-identical routes with the old and new
+binary when no groups are set.
+
+**Known limits:** construction (`sg_construct_cfrs.c`) and single-request cost
+estimates (`sg_cost.c`) still sum per-row service; they only seed or rank, and
+can only overstate time.
+The insertion work-delta (`max_total_work`) ignores how an insertion changes
+the *setup-class* time into the next stop; that pre-existing gap is left as is
+so models without groups are unaffected.

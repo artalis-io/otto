@@ -18426,6 +18426,360 @@ static void test_strategy_order_clustered(void) {
 
 /* ===== main ===== */
 
+/* ---------- shared drops (service_group) ---------- */
+
+/* A plain-matrix model: location 0 is the depot. dur[] is row-major
+   loc_count x loc_count seconds (distance = duration). One dimension. */
+static SGContext *sd_make_ctx(uint32_t loc_count, const double *dur, int max_iter, uint64_t seed) {
+    SGContext *ctx = make_config(max_iter, seed);
+    uint32_t i, depot;
+    sg_set_dimension_count(ctx, 1);
+    for (i = 0; i < loc_count; i++) {
+        uint32_t id = sg_add_location(ctx);
+        assert(id == i);
+        assert(sg_location_set_coords(ctx, id, (double)i, 0.0) == SG_STATUS_OK);
+    }
+    assert(sg_set_travel_matrix(ctx, loc_count, dur, dur) == SG_STATUS_OK);
+    depot = sg_add_depot(ctx);
+    assert(depot != UINT32_MAX);
+    assert(sg_depot_set_location_id(ctx, depot, 0) == SG_STATUS_OK);
+    assert(sg_depot_set_time_window(ctx, depot, 0, 86400) == SG_STATUS_OK);
+    return ctx;
+}
+
+static uint32_t sd_add_vehicle(SGContext *ctx, int32_t shift_early, int32_t shift_late,
+                               double capacity, int multi_trip, int32_t reload) {
+    uint32_t v = sg_add_vehicle(ctx);
+    assert(v != UINT32_MAX);
+    assert(sg_vehicle_set_depots(ctx, v, 0, 0) == SG_STATUS_OK);
+    assert(sg_vehicle_set_shift_time_window(ctx, v, shift_early, shift_late) == SG_STATUS_OK);
+    assert(sg_vehicle_set_capacity(ctx, v, &capacity, 1) == SG_STATUS_OK);
+    if (multi_trip) {
+        assert(sg_vehicle_set_max_trips(ctx, v, 0) == SG_STATUS_OK);
+        assert(sg_vehicle_set_trip_reload_seconds(ctx, v, reload) == SG_STATUS_OK);
+    }
+    return v;
+}
+
+/* Delivery of one unit at a location; returns the request id (task id equal). */
+static uint32_t sd_add_delivery(SGContext *ctx, uint32_t loc, int32_t early, int32_t late,
+                                int32_t service, uint32_t group) {
+    double demand = -1.0;
+    uint32_t req = sg_add_request(ctx);
+    uint32_t task = sg_add_task(ctx, SG_TASK_DELIVERY);
+    assert(req != UINT32_MAX && task != UINT32_MAX);
+    assert(sg_task_set_location_id(ctx, task, loc) == SG_STATUS_OK);
+    assert(sg_task_set_time_window(ctx, task, early, late) == SG_STATUS_OK);
+    assert(sg_task_set_service_seconds(ctx, task, service) == SG_STATUS_OK);
+    assert(sg_task_set_demand(ctx, task, &demand, 1) == SG_STATUS_OK);
+    assert(sg_request_bind_delivery_task(ctx, req, task) == SG_STATUS_OK);
+    if (group) assert(sg_task_set_service_group(ctx, task, group) == SG_STATUS_OK);
+    return req;
+}
+
+/* Independent replay of the published rule, from reported stops only:
+   - a stop's start is max(arrival, tw_early) and must be <= tw_late;
+   - consecutive stops of one trip with the same nonzero group form one drop:
+     the next member is reached when the previous one starts, and the drop's
+     service_seconds is paid once, after its last member;
+   - a trip start returns to the depot and reloads first.
+   Checks reported arrival/start/departure, route duration and shift end.
+   Returns the number of served requests. */
+static uint32_t sd_replay_and_check(SGContext *ctx, const double *dur, uint32_t loc_count,
+                                    int32_t reload) {
+    uint32_t ri, served = 0;
+    const double tol = 1e-6;
+    for (ri = 0; ri < sg_solution_get_route_count(ctx); ri++) {
+        uint32_t v = sg_solution_get_route_vehicle_id(ctx, ri);
+        const SGVehicleRecord *veh = &ctx->vehicles[v];
+        uint32_t n = sg_solution_get_route_stop_count(ctx, ri);
+        uint32_t k, prev_loc = 0, prev_trip = 0;
+        double depot_depart = veh->has_shift_time_window ? (double)veh->shift_early : 0.0;
+        double t = depot_depart;            /* physical time at prev_loc, ready to leave */
+        double prev_start = 0.0;
+        const SGTaskRecord *prev_task = NULL;
+        SGSolutionStop prev_stop;
+        if (n == 0) continue;
+        for (k = 0; k < n; k++) {
+            SGSolutionStop s;
+            const SGTaskRecord *task;
+            double arrival, start;
+            int same_drop;
+            assert(sg_solution_get_route_stop(ctx, ri, k, &s) == SG_STATUS_OK);
+            task = &ctx->tasks[s.task_id];
+            assert(task->location_id < loc_count);
+            same_drop = prev_task && s.trip_index == prev_trip && task->service_group != 0 &&
+                        task->service_group == prev_task->service_group;
+            if (prev_task) {
+                double prev_dep = same_drop ? prev_start : prev_start + (double)prev_task->service_seconds;
+                assert(fabs(prev_stop.departure - prev_dep) < tol);
+                t = prev_dep;
+            }
+            if (k > 0 && s.trip_index != prev_trip) {
+                assert(s.trip_index == prev_trip + 1U);
+                t += dur[(size_t)prev_loc * loc_count + 0] + (double)reload;
+                prev_loc = 0;
+            }
+            arrival = t + dur[(size_t)prev_loc * loc_count + task->location_id];
+            start = arrival > (double)task->tw_early ? arrival : (double)task->tw_early;
+            assert(fabs(s.arrival - arrival) < tol);
+            assert(fabs(s.service_start - start) < tol);
+            assert(start <= (double)task->tw_late + tol);
+            prev_task = task;
+            prev_start = start;
+            prev_stop = s;
+            prev_trip = s.trip_index;
+            prev_loc = task->location_id;
+            served++;
+        }
+        /* last stop pays its drop */
+        assert(fabs(prev_stop.departure - (prev_start + (double)prev_task->service_seconds)) < tol);
+        t = prev_stop.departure + dur[(size_t)prev_loc * loc_count + 0];
+        assert(fabs(sg_solution_get_route_duration(ctx, ri) - (t - depot_depart)) < tol);
+        if (veh->has_shift_time_window) assert(t <= (double)veh->shift_late + tol);
+    }
+    assert(served + sg_get_unassigned(ctx) == ctx->num_requests);
+    return served;
+}
+
+/* Two rows delivered together cost one unloading: a shift that fits
+   drive + 1 hour + drive serves both on one truck only with the group. */
+static void test_shared_drop_charges_once(void) {
+    const double dur[4] = {0, 600, 600, 0};
+    int grouped;
+    for (grouped = 0; grouped <= 1; grouped++) {
+        SGContext *ctx = sd_make_ctx(2, dur, 300, 42);
+        sd_add_vehicle(ctx, 0, 600 + 3600 + 600 + 100, 10.0, 0, 0);
+        sd_add_delivery(ctx, 1, 0, 86400, 3600, grouped ? 7 : 0);
+        sd_add_delivery(ctx, 1, 0, 86400, 3600, grouped ? 7 : 0);
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        sd_replay_and_check(ctx, dur, 2, 0);
+        assert(sg_get_unassigned(ctx) == (grouped ? 0U : 1U));
+        if (grouped) {
+            SGSolutionStop a, b;
+            assert(sg_solution_get_route_stop(ctx, 0, 0, &a) == SG_STATUS_OK);
+            assert(sg_solution_get_route_stop(ctx, 0, 1, &b) == SG_STATUS_OK);
+            assert(fabs(a.arrival - 600) < 1e-9 && fabs(a.service_start - 600) < 1e-9 &&
+                   fabs(a.departure - 600) < 1e-9);
+            assert(fabs(b.arrival - 600) < 1e-9 && fabs(b.service_start - 600) < 1e-9 &&
+                   fabs(b.departure - 4200) < 1e-9);
+            assert(fabs(sg_solution_get_route_duration(ctx, 0) - 4800) < 1e-9);
+            assert(fabs(sg_solution_get_route_waiting(ctx, 0)) < 1e-9);
+        }
+        sg_free(ctx);
+    }
+}
+
+/* Each member keeps its own window: a member that opens later makes the drop
+   wait for it; a member whose window closed before arrival is not served there. */
+static void test_shared_drop_member_windows(void) {
+    const double dur[4] = {0, 600, 600, 0};
+    SGContext *ctx = sd_make_ctx(2, dur, 300, 42);
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 3600, 3);
+    sd_add_delivery(ctx, 1, 1800, 86400, 3600, 3);
+    sd_add_delivery(ctx, 1, 0, 500, 3600, 3);   /* closes before anyone can arrive */
+    assert(sg_solve(ctx) == SG_STATUS_OK);
+    assert(sd_replay_and_check(ctx, dur, 2, 0) == 2);
+    assert(sg_get_unassigned(ctx) == 1 && sg_solution_get_unassigned_request(ctx, 0) == 2);
+    /* drive 600, wait to 1800 for the later member, unload once, drive back */
+    assert(fabs(sg_solution_get_route_duration(ctx, 0) - (1800 + 3600 + 600)) < 1e-9);
+    sg_free(ctx);
+}
+
+/* A reload ends the drop: two members split over two trips pay twice. */
+static void test_shared_drop_reload_breaks_chain(void) {
+    const double dur[4] = {0, 600, 600, 0};
+    SGContext *ctx = sd_make_ctx(2, dur, 300, 42);
+    sd_add_vehicle(ctx, 0, 86400, 1.0, 1, 900);   /* one unit per trip */
+    sd_add_delivery(ctx, 1, 0, 86400, 3600, 5);
+    sd_add_delivery(ctx, 1, 0, 86400, 3600, 5);
+    assert(sg_solve(ctx) == SG_STATUS_OK);
+    assert(sd_replay_and_check(ctx, dur, 2, 900) == 2);
+    assert(sg_solution_get_route_trip_count(ctx, 0) == 2);
+    assert(fabs(sg_solution_get_route_duration(ctx, 0) - (2 * (600 + 3600 + 600) + 900)) < 1e-9);
+    sg_free(ctx);
+}
+
+/* Malformed or unsupported groups are refused, never approximated. */
+static void test_shared_drop_validation(void) {
+    const double dur[9] = {0, 600, 700, 600, 0, 300, 700, 300, 0};
+    SGContext *ctx;
+
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* spans two locations */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 2, 0, 86400, 600, 9);
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    sg_free(ctx);
+
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* differing service time */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 1, 0, 86400, 0, 9);
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    sg_free(ctx);
+
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* with setup classes */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    assert(sg_set_num_setup_classes(ctx, 1) == SG_STATUS_OK);
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    sg_free(ctx);
+
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* valid; then a break policy */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    assert(sg_validate_model(ctx) == SG_STATUS_OK);
+    ctx->vehicles[0].has_break_policy = 1;
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    sg_free(ctx);
+
+    {   /* JSON: negative or fractional group ids are rejected at parse */
+        const char *bad[2] = {
+            "{\"config\":{\"max_iterations\":10},\"locations\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":0}],"
+            "\"depots\":[{\"location_id\":0}],\"vehicles\":[{\"start_depot_id\":0,\"end_depot_id\":0,\"capacity\":[9]}],"
+            "\"tasks\":[{\"type\":\"delivery\",\"location_id\":1,\"tw_early\":0,\"tw_late\":9999,\"service_seconds\":60,\"demand\":[-1],\"service_group\":-1}],"
+            "\"requests\":[{\"delivery_task_id\":0}],\"travel\":{\"location_count\":2,\"distances\":[0,1,1,0],\"durations\":[0,1,1,0]}}",
+            "{\"config\":{\"max_iterations\":10},\"locations\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":0}],"
+            "\"depots\":[{\"location_id\":0}],\"vehicles\":[{\"start_depot_id\":0,\"end_depot_id\":0,\"capacity\":[9]}],"
+            "\"tasks\":[{\"type\":\"delivery\",\"location_id\":1,\"tw_early\":0,\"tw_late\":9999,\"service_seconds\":60,\"demand\":[-1],\"service_group\":1.5}],"
+            "\"requests\":[{\"delivery_task_id\":0}],\"travel\":{\"location_count\":2,\"distances\":[0,1,1,0],\"durations\":[0,1,1,0]}}"};
+        int i;
+        for (i = 0; i < 2; i++) {
+            int code = 0;
+            size_t len = 0;
+            char *resp = sg_api_solve(bad[i], strlen(bad[i]), &code, &len);
+            assert(resp != NULL);
+            assert(code != 200);
+            free(resp);
+        }
+    }
+}
+
+/* Groups of 0 are the feature switched off: identical solution. */
+static void test_shared_drop_off_is_identity(void) {
+    const double dur[9] = {0, 600, 700, 600, 0, 300, 700, 300, 0};
+    int pass;
+    double dist[2], durn[2];
+    uint32_t stops[2], unassigned[2];
+    for (pass = 0; pass < 2; pass++) {
+        SGContext *ctx = sd_make_ctx(3, dur, 500, 7);
+        uint32_t i;
+        sd_add_vehicle(ctx, 0, 30000, 3.0, 1, 900);
+        sd_add_vehicle(ctx, 0, 30000, 3.0, 1, 900);
+        for (i = 0; i < 8; i++) {
+            uint32_t r = sd_add_delivery(ctx, 1 + (i % 2), (int32_t)(i * 1000), 40000, 1200, 0);
+            if (pass == 1) assert(sg_task_set_service_group(ctx, ctx->requests[r].delivery_task_id, 0) == SG_STATUS_OK);
+        }
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        assert(!ctx->has_service_groups);
+        dist[pass] = 0; durn[pass] = 0; stops[pass] = 0;
+        for (i = 0; i < sg_solution_get_route_count(ctx); i++) {
+            dist[pass] += sg_solution_get_route_distance(ctx, i);
+            durn[pass] += sg_solution_get_route_duration(ctx, i);
+            stops[pass] += sg_solution_get_route_stop_count(ctx, i);
+        }
+        unassigned[pass] = sg_get_unassigned(ctx);
+        sg_free(ctx);
+    }
+    assert(dist[0] == dist[1] && durn[0] == durn[1] && stops[0] == stops[1] && unassigned[0] == unassigned[1]);
+}
+
+/* The O(1) cached insertion check must agree with the full sequence check at
+   every position, including positions inside, before and after a drop. */
+static void test_shared_drop_cached_eval_agrees(void) {
+    const double dur[9] = {0, 600, 900, 600, 0, 400, 900, 400, 0};
+    uint64_t seed;
+    for (seed = 1; seed <= 40; seed++) {
+        SGContext *ctx = sd_make_ctx(3, dur, 10, seed);
+        SGRouteSolution sol;
+        uint32_t *cand;
+        uint32_t i, r, pos, n = 7;
+        int32_t shift_late = 9000 + (int32_t)(seed * 811 % 9000);
+        sd_add_vehicle(ctx, 0, shift_late, 10.0, 0, 0);
+        for (i = 0; i < n; i++) {
+            uint32_t loc = 1 + (uint32_t)((seed + i * 3) % 2);
+            int32_t early = (int32_t)((seed * 37 + i * 1301) % 6000);
+            sd_add_delivery(ctx, loc, early, early + 2000 + (int32_t)((i * 977) % 7000),
+                            loc == 1 ? 1800 : 600, loc == 1 ? 1 : ((seed % 2) ? 2 : 0));
+        }
+        assert(sg_validate_model(ctx) == SG_STATUS_OK);
+        assert(sg_prepare_travel(ctx) == SG_STATUS_OK);
+        assert(sg_route_solution_init(ctx, &sol) == AR_STATUS_OK);
+        cand = (uint32_t *)malloc((size_t)(sol.route_stride + 1U) * sizeof(uint32_t));
+        assert(cand != NULL);
+        for (r = 0; r < n; r++) {
+            int inserted = 0;
+            for (pos = 0; pos <= sol.route_lengths[0]; pos++) {
+                double cs = 0, cd = 0, fs = 0, fd = 0;
+                int c_ok = sg_route_eval_insertion_cached(ctx, &sol, r, 0, pos, &cs, &cd);
+                int f_ok = sg_route_eval_insertion(ctx, &sol, r, 0, pos, cand, NULL, &fs, &fd);
+                assert(c_ok == f_ok);
+                if (c_ok) assert(fabs(cd - fd) < 1e-6);
+            }
+            for (pos = 0; pos <= sol.route_lengths[0] && !inserted; pos++) {
+                double fs = 0, fd = 0;
+                if (sg_route_eval_insertion(ctx, &sol, r, 0, pos, cand, NULL, &fs, &fd)) {
+                    assert(sg_route_apply_insertion(ctx, &sol, r, 0, pos, fd) == AR_STATUS_OK);
+                    inserted = 1;
+                }
+            }
+        }
+        free(cand);
+        sg_route_solution_reset(&sol);
+        sg_free(ctx);
+    }
+}
+
+/* Randomised: every solved route, single- and multi-trip, replays exactly
+   under the rule, and every hard window holds. */
+static void test_shared_drop_random_replay(void) {
+    uint64_t seed;
+    uint32_t total_served = 0, drops_seen = 0;
+    for (seed = 1; seed <= 60; seed++) {
+        uint32_t L = 3 + (uint32_t)(seed % 4), i, j, ri;
+        double dur[49];
+        SGContext *ctx;
+        uint32_t n = 6 + (uint32_t)(seed % 9);
+        int32_t reload = 600 + (int32_t)(seed % 3) * 300;
+        for (i = 0; i < L; i++) {
+            for (j = 0; j < L; j++) {
+                dur[i * L + j] = (i == j) ? 0.0 : 300.0 + (double)(((i + j) * 7919 + seed * 31) % 1200);
+            }
+        }
+        ctx = sd_make_ctx(L, dur, 400, seed);
+        sd_add_vehicle(ctx, 0, 36000, 3.0, 1, reload);
+        sd_add_vehicle(ctx, 3600, 30000, 4.0, (seed % 2) == 0, reload);
+        if (seed % 3 == 0) sd_add_vehicle(ctx, 0, 20000, 2.0, 0, 0);
+        for (i = 0; i < n; i++) {
+            uint32_t loc = 1 + (uint32_t)((i * 5 + seed) % (L - 1));
+            int grouped = (loc % 2) == 1;                    /* odd locations are shared drops */
+            int32_t svc = grouped ? 600 * (int32_t)(1 + loc % 3) : 300 + (int32_t)((i * 131) % 1500);
+            int32_t early = (int32_t)((seed * 53 + i * 1777) % 15000);
+            int32_t late = (i % 4 == 0) ? 86400 : early + 1500 + (int32_t)((i * 3331 + seed) % 9000);
+            sd_add_delivery(ctx, loc, early, late, svc, grouped ? loc : 0);
+        }
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        total_served += sd_replay_and_check(ctx, dur, L, reload);
+        for (ri = 0; ri < sg_solution_get_route_count(ctx); ri++) {
+            uint32_t k, sn = sg_solution_get_route_stop_count(ctx, ri);
+            for (k = 1; k < sn; k++) {
+                SGSolutionStop a, b;
+                sg_solution_get_route_stop(ctx, ri, k - 1, &a);
+                sg_solution_get_route_stop(ctx, ri, k, &b);
+                if (a.trip_index == b.trip_index && ctx->tasks[a.task_id].service_group != 0 &&
+                    ctx->tasks[a.task_id].service_group == ctx->tasks[b.task_id].service_group) drops_seen++;
+            }
+        }
+        sg_free(ctx);
+    }
+    assert(total_served > 300);
+    assert(drops_seen > 50);   /* the rule was actually exercised */
+}
+
 int main(void) {
     printf("surge test suite\n");
     printf("================\n");
@@ -18609,6 +18963,13 @@ int main(void) {
     RUN_TEST(test_setup_time_same_class);
     RUN_TEST(test_setup_time_different_class);
     RUN_TEST(test_setup_time_asymmetric);
+    RUN_TEST(test_shared_drop_charges_once);
+    RUN_TEST(test_shared_drop_member_windows);
+    RUN_TEST(test_shared_drop_reload_breaks_chain);
+    RUN_TEST(test_shared_drop_validation);
+    RUN_TEST(test_shared_drop_off_is_identity);
+    RUN_TEST(test_shared_drop_cached_eval_agrees);
+    RUN_TEST(test_shared_drop_random_replay);
 
     /* Per-operator telemetry */
     RUN_TEST(test_operator_telemetry_basic);
@@ -19033,9 +19394,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 483);
+    assert(tests_run == 490);
 #else
-    assert(tests_run == 459);
+    assert(tests_run == 466);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }
