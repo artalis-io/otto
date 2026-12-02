@@ -49,7 +49,20 @@ typedef struct {
  * ============================================================================ */
 
 static SGStatus sg_context_clone_init(SGContext *clone, const SGContext *src) {
-    memcpy(clone, src, sizeof(SGContext));
+    /* sg_cancel may write the atomic flag while workers are being cloned.
+     * Do not read that atomic object through memcpy's non-atomic byte reads. */
+    size_t cancel_offset = offsetof(SGContext, cancel_requested);
+    size_t after_cancel = cancel_offset + sizeof(src->cancel_requested);
+    memcpy(clone, src, cancel_offset);
+    memcpy((char *)clone + after_cancel, (const char *)src + after_cancel,
+           sizeof(SGContext) - after_cancel);
+    clone->loading_cache = NULL;
+    clone->loading_v2_cache = NULL;
+    clone->loading_v2_committed_report = NULL;
+#ifdef SG_LOADING_PROFILE
+    memset(&clone->loading_profile, 0, sizeof(clone->loading_profile));
+#endif
+    clone->parent_cancel = &src->cancel_requested;
 
     /* Fresh RNG for this clone */
     clone->op_rng = sh_rng_create_default();
@@ -104,7 +117,20 @@ static SGStatus sg_context_clone_init(SGContext *clone, const SGContext *src) {
     return SG_STATUS_OK;
 }
 
-static void sg_context_clone_free(SGContext *clone) {
+static void sg_context_clone_free(SGContext *clone, SGContext *master) {
+#ifdef SG_LOADING_PROFILE
+#define ADD(field) master->loading_profile.field += clone->loading_profile.field
+    ADD(round_calls); ADD(cache_hits); ADD(checker_calls); ADD(checker_ns);
+    ADD(insertion_calls); ADD(insertion_ns);
+#undef ADD
+#else
+    (void)master;
+#endif
+    free(clone->loading_cache);
+    free(clone->loading_v2_cache);
+    clone->loading_v2_cache = NULL;
+    sg_loading_v2_report_invalidate(clone);
+    clone->loading_cache = NULL;
     sh_rng_free(clone->op_rng);
     clone->op_rng = NULL;
 
@@ -126,6 +152,17 @@ static void sg_context_clone_free(SGContext *clone) {
     /* scratch is freed inside sg_solve_route_model already */
     /* Do NOT free model data (depots, vehicles, requests, matrices, etc.) */
     /* Do NOT free warm start pointers — they're borrowed from population pool */
+}
+
+/* Incoming manual plans are borrowed just like elite-pool plans. In particular
+ * a frozen request must keep its authoritative vehicle in generation zero;
+ * clearing these routes made every clone reject an otherwise valid model. */
+static void sg_borrow_initial_routes(SGContext *clone, const SGContext *src) {
+    clone->initial_route_vehicle_ids = src->initial_route_vehicle_ids;
+    clone->initial_route_request_ids = src->initial_route_request_ids;
+    clone->initial_route_lengths = src->initial_route_lengths;
+    clone->num_initial_routes = src->num_initial_routes;
+    clone->total_initial_requests = src->total_initial_requests;
 }
 
 /* ============================================================================
@@ -634,7 +671,10 @@ static void sg_srex_build_warm_start(const SGPopulationMember *p1,
  * Public API
  * ============================================================================ */
 
-SGStatus sg_solve_parallel(SGContext *ctx, uint32_t num_threads) {
+static SGStatus sg_solve_parallel_impl(SGContext *ctx, uint32_t num_threads) {
+#ifdef SG_LOADING_PROFILE
+    if (ctx) memset(&ctx->loading_profile, 0, sizeof(ctx->loading_profile));
+#endif
     SGParallelWorkItem *items = NULL;
     ShWorkQueue *queue = NULL;
     ShWorkerPool *pool = NULL;
@@ -697,6 +737,7 @@ SGStatus sg_solve_parallel(SGContext *ctx, uint32_t num_threads) {
 
         status = sg_context_clone_init(&items[i].clone, ctx);
         if (status != SG_STATUS_OK) goto cleanup;
+        sg_borrow_initial_routes(&items[i].clone, ctx);
 
         sh_completion_init(&items[i].completion);
 
@@ -773,10 +814,22 @@ cleanup:
     /* Free clones and completions */
     for (i = 0; i < num_threads; i++) {
         sh_completion_cleanup(&items[i].completion);
-        sg_context_clone_free(&items[i].clone);
+        sg_context_clone_free(&items[i].clone, ctx);
     }
     free(items);
 
+    if (ctx->hard_loading && ctx->final_solution) {
+        /* Revalidate with soft infeasible-space exploration disabled: publication
+         * must enforce ordinary hard constraints as well as physical loading. */
+        int penalty_enabled = ctx->penalty.enabled;
+        ctx->penalty.enabled = 0;
+        int valid = sg_route_solution_validate(ctx->final_solution, ctx);
+        ctx->penalty.enabled = penalty_enabled;
+        if (!valid) {
+            sg_route_solution_free(ctx->final_solution, NULL); ctx->final_solution = NULL;
+            sg_set_error(ctx, "hard loading: refused unverified worker result"); status = SG_STATUS_ERROR;
+        }
+    }
     return status;
 }
 
@@ -786,7 +839,10 @@ cleanup:
 
 #define SG_POP_DEFAULT_GENERATIONS 3
 
-SGStatus sg_solve_population(SGContext *ctx, const SGPopulationConfig *cfg) {
+static SGStatus sg_solve_population_impl(SGContext *ctx, const SGPopulationConfig *cfg) {
+#ifdef SG_LOADING_PROFILE
+    if (ctx) memset(&ctx->loading_profile, 0, sizeof(ctx->loading_profile));
+#endif
     uint32_t num_threads, pop_size, num_gens;
     double xover_frac;
     SGPopulationMember *pop_pool = NULL;
@@ -901,6 +957,7 @@ SGStatus sg_solve_population(SGContext *ctx, const SGPopulationConfig *cfg) {
 
             status = sg_context_clone_init(&items[i].clone, ctx);
             if (status != SG_STATUS_OK) goto gen_cleanup;
+            if (g == 0) sg_borrow_initial_routes(&items[i].clone, ctx);
 
             /* S27f: Scale penalty weights for dynamic penalty adaptation */
             if (penalty_scale != 1.0) {
@@ -939,7 +996,10 @@ SGStatus sg_solve_population(SGContext *ctx, const SGPopulationConfig *cfg) {
                 uint32_t parent = sg_population_tournament_select(
                     pop_pool, pop_pool_size, select_rng, ctx->num_requests);
 
-                if (i < crossover_cutoff && pop_pool_size >= 2) {
+                if (i < crossover_cutoff && pop_pool_size >= 2 && !ctx->has_frozen) {
+                    /* SREX can discard singleton fragments, including a frozen
+                     * request. Use a complete validated parent for frozen plans;
+                     * population ALNS/diversity still runs on every worker. */
                     /* SREX crossover: merge two tournament-selected parents */
                     uint32_t parent2 = sg_population_tournament_select(
                         pop_pool, pop_pool_size, select_rng, ctx->num_requests);
@@ -1049,7 +1109,7 @@ gen_cleanup:
             items[i].clone.total_initial_requests = 0;
             items[i].owns_warm_start = 0;
             sh_completion_cleanup(&items[i].completion);
-            sg_context_clone_free(&items[i].clone);
+            sg_context_clone_free(&items[i].clone, ctx);
         }
         memset(items, 0, (size_t)num_threads * sizeof(SGParallelWorkItem));
 
@@ -1118,7 +1178,35 @@ pop_cleanup:
     sh_rng_free(select_rng);
     free(items);
 
+    if (ctx->hard_loading && ctx->final_solution) {
+        /* Revalidate with soft infeasible-space exploration disabled: publication
+         * must enforce ordinary hard constraints as well as physical loading. */
+        int penalty_enabled = ctx->penalty.enabled;
+        ctx->penalty.enabled = 0;
+        int valid = sg_route_solution_validate(ctx->final_solution, ctx);
+        ctx->penalty.enabled = penalty_enabled;
+        if (!valid) {
+            sg_route_solution_free(ctx->final_solution, NULL); ctx->final_solution = NULL;
+            sg_set_error(ctx, "hard loading: refused unverified worker result"); status = SG_STATUS_ERROR;
+        }
+    }
     return status;
+}
+
+SGStatus sg_solve_parallel(SGContext *ctx, uint32_t num_threads) {
+    if (ctx) {
+        sg_loading_v2_report_invalidate(ctx);
+        if (ctx->loading_v2.schema_version) sg_loading_v2_clear_error(ctx);
+    }
+    return sg_cancel_result(ctx, sg_solve_parallel_impl(ctx, num_threads));
+}
+
+SGStatus sg_solve_population(SGContext *ctx, const SGPopulationConfig *cfg) {
+    if (ctx) {
+        sg_loading_v2_report_invalidate(ctx);
+        if (ctx->loading_v2.schema_version) sg_loading_v2_clear_error(ctx);
+    }
+    return sg_cancel_result(ctx, sg_solve_population_impl(ctx, cfg));
 }
 
 #endif /* SG_HAS_THREADS */

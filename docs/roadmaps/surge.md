@@ -1805,7 +1805,7 @@ These are real-world features that require larger architectural changes:
 | **Driver breaks / HoSE** | ✅ Complete. Abstract break model — generic `(max_work, break_duration, max_total_work)` maps to both EU EC 561 and US FMCSA rules. |
 | **Multiple trips** | ✅ Complete. Multi-route-per-vehicle state with depot reload modeling. `sg_vehicle_set_max_trips()`. |
 | **Time-dependent travel** | ✅ Complete. Speed profiles (step-function multipliers), per-vehicle travel profiles, and time-indexed travel brackets (multiple complete matrices by departure time). `sg_set_travel_time_bracket()` + `sg_travel_profile_add_time_bracket()`. |
-| **Load stacking / 3D loading constraints** | 🔲 Design approved (3L checker, 2026-10); not started. Per-order stack compatibility, max stack height, weight-on-top limits, non-stackable/orientation flags, and LIFO unload order (2L/3L-CVRP). Bounded Tier-2 loading-feasibility check in the insertion evaluator. See "3L loading checker (design)" below. |
+| **Load stacking / 3D loading constraints** | 🔲 P1 checker and opt-in P2 native/HGS integration implemented (2026-11); real-data validation pending. Per-order stack compatibility, max stack height, weight-on-top limits, non-stackable/orientation flags, and LIFO unload order (2L/3L-CVRP). Bounded Tier-2 loading-feasibility check in the insertion evaluator. See "3L loading checker (design)" below. |
 
 #### Load stacking / 3D loading constraints
 
@@ -1842,21 +1842,33 @@ unload order matters. Without these it cannot be modeled.
 
 #### 3L loading checker (design, 2026-10)
 
-**Status:** design approved; not started. A bounded Tier-2 loading-feasibility
-module, scoped to one real distribution fleet, prioritized over further
-speculative multi-trip perf work (direct operational value). Grounded in that
-deployment's data: "pallets" are a FRACTIONAL footprint quantity (partial/half-height
-pallets that stack), floor slots are 17 (rigid) / 33 (semi) / 34 (drawbar), and
-the loading unit is a ROUND (truckload), not the whole multi-round trip.
+**Implementation clarification (2026-11):** see
+[`design-surge-loading.md`](../design-surge-loading.md). P1 uses explicit physical
+units, not inferred half-height fractions. UNKNOWN is not hard feasibility;
+search exhaustion is not a proof of infeasibility. Missing customer data remains
+a prerequisite for real-world validation. P2 coupling is specified in [`design-surge-loading-p2.md`](../design-surge-loading-p2.md).
 
-**Operational decisions (from the design session):**
+
+**Status:** P1 standalone C checker and opt-in P2 native/HGS coupling implemented;
+historical physical-data validation pending. A bounded Tier-2 loading-feasibility
+module, scoped to one real distribution fleet, prioritized over further
+speculative multi-trip perf work (direct operational value). Existing deployment exports contain fractional pallet quantities, but these do
+not establish physical footprint or height. The original design used 17 rigid /
+33 semi / 34 drawbar floor positions as examples, not defaults. The supplied
+process document establishes the semi's 33 positions and conditional 66-pallet
+case; actual vehicle geometry requires validated input. The loading unit is a
+ROUND (truckload), not the whole multi-round shift.
+
+**Intended model (input availability corrected 2026-11):**
 - **Access is per-vehicle** (the fleet is mixed): each vehicle carries an
   `access_model ∈ {REAR_LIFO, SIDE_FREE}`. Rear-load vehicles couple loading to
   route order (LIFO from the door); side-accessible vehicles are order-free.
-- **Per-product stack classes** are available in the data, so the stacking rule
-  is explicit allowed `bottom_class -> {top_classes}`, max layers, max stack
-  weight (not a uniform approximation).
-- **Footprints + heights** are available, so real height/clearance is checked.
+- **Per-product stack classes** are required external inputs, not yet supplied
+  for the current customer. Rules are explicit allowed
+  `bottom_class -> {top_classes}`, layer/count limits and support weight limits
+  (not a uniform approximation).
+- **Footprints + heights** must be supplied; fractional quantities cannot stand
+  in for measured heights or vehicle clearance.
 - Open parameter: the reshuffle policy for rear-load vehicles (may the driver
   temporarily move other customers' pallets). Modeled as a per-vehicle attribute
   defaulting to "none" (strict LIFO); bounded-cost reshuffle is deferred to P3.
@@ -1868,8 +1880,9 @@ load3l_check(vehicle_geom, ordered_stops, pallets_per_stop)
        | INFEASIBLE + a reason (which stop/stack/limit)
        | UNKNOWN    (outside the narrow rules / search budget exceeded)
 ```
-`UNKNOWN` lets the solver fall back to today's scalar pallet capacity, so a solve
-never blocks on a checker gap.
+`UNKNOWN` is not a loading-feasibility certificate. Legacy scalar-only mode may
+continue explicitly unverified; hard loading must reject incomplete or unknown
+verification (clarified 2026-11; see the implementation contract).
 
 **Inputs:** vehicle geometry (ordered floor slots indexed by depth from the rear
 door for LIFO columns, clearance height, `access_model`, reshuffle policy, max
@@ -1883,10 +1896,11 @@ with pallets grouped per stop.
   compatibility, max layers, stack weight, height <= clearance, within slot count.
   Narrow first-fit-decreasing + bounded backtracking; FEASIBLE / INFEASIBLE /
   UNKNOWN (budget exceeded). Route order irrelevant.
-- `REAR_LIFO`: order-aware. Columns are LIFO from the door, so unload order is
-  geometry-fixed and must match the route's reverse delivery order. No reshuffle =
-  hard LIFO; bounded reshuffle = a capped cost (P3). Here an insertion's POSITION
-  in the trip is part of loading feasibility, not just its presence.
+- `REAR_LIFO`: order-aware. Nearer occupied slots in a lane and upper units
+  must be unloaded before the units they block. Strict mode permits no temporary
+  offload. Proposed bounded reshuffling (P3) requires explicit valid operations,
+  permission and hard limits, with added time/cost. An insertion's POSITION in
+  the trip is part of loading feasibility, not just its presence.
 
 **Performance (critical; the insertion eval is the hot path):** two-tier, like the
 capacity fast path. Hot path per insertion = a cheap NECESSARY-CONDITION prefilter
@@ -1899,7 +1913,7 @@ generation counter). An exact packer in the inner loop would dwarf the solve.
 **Surge integration:** insertion eval runs the prefilter after capacity/time;
 final validation runs the exact checker per committed trip and folds a rejection
 into M1's repair-or-reject discipline (never commit a load the checker rejects;
-UNKNOWN falls back to scalar capacity). Gated like `hard_capacity`.
+UNKNOWN cannot satisfy hard loading). Gated like `hard_capacity`.
 
 **v1 boundaries (narrow):** standard EUR footprint + half-height stacking,
 per-vehicle access model, per-product stack classes (max layers / max stack
@@ -1913,8 +1927,17 @@ beyond half-height, no general 3D bin packer.
    coupling yet. Confirm the rules match reality before trusting them.
 2. **P2 (integrate):** necessary-condition prefilter in the insertion eval + exact
    check at commit with caching + UNKNOWN fallback.
-3. **P3 (reshuffle):** bounded-cost reshuffle for the rear-load vehicles that allow
-   it (hard LIFO -> soft cost).
+3. **P3 (reshuffle):** explicit bounded stage/deliver/restore witnesses for rear-load
+   vehicles and sites that permit them. Handling adds schedule time and cost;
+   physical feasibility, permissions and limits stay hard constraints. Design
+   only: [bounded reshuffling](../design-surge-reshuffling.md).
+
+**Next design review (2026-11-08):** review both
+[axle loads](../design-surge-axle-loads.md) and
+[bounded reshuffling](../design-surge-reshuffling.md), then implement axle loads
+first. Validate existing stackability against real historical truckloads in
+parallel. See [scope, evidence and approval gates](../design-surge-loading-next.md).
+Neither design is implemented or activated; no physical customer facts are inferred.
 
 Distinct from the existing LIFO/FIFO PD policy (that governs *visit order*; this
 governs *physical placement*). Related: the fractional-pallet capacity dimension

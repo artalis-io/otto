@@ -171,6 +171,15 @@ jobs:
       - name: Test Surge scripts
         run: make -C surge scripts-test
 
+      - name: Test axle arithmetic against independent rational oracle
+        run: make -C surge axle-oracle-test loading-v2-cli-test axle-physics-test
+
+      - name: Test native loading JSON with population solver
+        run: make -C surge loading-cli-test
+
+      - name: Test loading benchmark references and HGS regression harness
+        run: make -C surge loading-benchmark-test
+
       # Surge API is served by Keel (vendor/keel submodule)
       - name: Build Surge API
         run: |
@@ -748,6 +757,9 @@ jobs:
       # this suite was moved out of the C test target in the first place.
       - name: Test Surge scripts
         run: make -C surge scripts-test
+
+      - name: Test native loading JSON with population solver
+        run: make -C surge loading-cli-test
 
       # The FuelWise benchmark regression compares Ralph's MILP objectives
       # against glpsol. Running that on Windows checks Ralph's numerics under a

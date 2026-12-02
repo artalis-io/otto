@@ -89,6 +89,7 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
             time_cursor = (double)start_depot->tw_early;
         }
     }
+    if(ctx->loading_v2_has_departure && !sg_loading_v2_apply_departure(ctx,vehicle_id,&time_cursor))return 0;
     depot_depart = time_cursor;
     if (sol->route_depot_depart) {
         sol->route_depot_depart[vehicle_id] = depot_depart;
@@ -657,6 +658,8 @@ int sg_route_stop_sequence_check(const SGContext *ctx, uint32_t vehicle_id,
         return 1;
     }
 
+    if (ctx->hard_loading && !sg_loading_stops_ok(ctx, vehicle_id, stops, stop_count)) return 0;
+
     vehicle = &ctx->vehicles[vehicle_id];
     if (!vehicle->has_depots || vehicle->start_depot_id >= ctx->num_depots ||
         vehicle->end_depot_id >= ctx->num_depots) {
@@ -924,6 +927,7 @@ int sg_route_stop_sequence_check(const SGContext *ctx, uint32_t vehicle_id,
         sg_flex_bound(&flex, (double)start_depot->tw_late - time_cursor);
     }
 
+    if(ctx->loading_v2_has_departure && !sg_loading_v2_apply_departure(ctx,vehicle_id,&time_cursor))goto done;
     prev_loc = vehicle->start_location_id;
     {
     uint32_t prev_request_id_seq = UINT32_MAX;
@@ -1503,6 +1507,8 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
     if (pos > route_len || route_len >= sol->route_stride) {
         return 0;
     }
+
+
 
     /* Backhaul: D-only request must be inserted before any PD pickup */
     if (ctx->has_backhaul && vehicle->backhaul &&
@@ -2258,6 +2264,9 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
         for (k = 0; k < SG_PENALTY_COUNT; k++)
             score += ctx->penalty.weight[k] * ins_violations[k];
     }
+
+    /* Ordinary constraints reject cheaply before exact physical checking. */
+    if (ctx->hard_loading && !sg_loading_insertion_ok(ctx, sol, request_id, vehicle_id, pos, 0)) return 0;
 
     *score_out = score;
     *new_route_distance_out = new_route_distance;
@@ -3125,8 +3134,13 @@ int sg_route_eval_pd_best_insertion_cached(
 }
 
 ARStatus sg_route_apply_insertion(const SGContext *ctx, SGRouteSolution *sol,
+    uint32_t request_id, uint32_t vehicle_id, uint32_t pos, double distance) {
+    return sg_route_apply_insertion_mode(ctx, sol, request_id, vehicle_id, pos, distance, 0);
+}
+
+ARStatus sg_route_apply_insertion_mode(const SGContext *ctx, SGRouteSolution *sol,
                                   uint32_t request_id, uint32_t vehicle_id,
-                                  uint32_t pos, double new_route_distance) {
+                                  uint32_t pos, double new_route_distance, int new_trip) {
     uint32_t *route;
     uint32_t old_len;
     double old_distance;
@@ -3158,13 +3172,25 @@ ARStatus sg_route_apply_insertion(const SGContext *ctx, SGRouteSolution *sol,
         return AR_STATUS_INVALID_ARG;
     }
 
+    if (new_trip) {
+        const SGVehicleRecord *vehicle = &ctx->vehicles[vehicle_id];
+        if (!old_len || pos != old_len || !vehicle->has_multi_trip) return AR_STATUS_INVALID_ARG;
+        uint32_t trips = 1;
+        const SGRouteStop *stops = sg_route_vehicle_stop_ptr_const(sol, vehicle_id);
+        for (uint32_t i = 1; i < sol->route_stop_lengths[vehicle_id]; ++i)
+            if (stops[i].trip_start) ++trips;
+        if (vehicle->max_trips && trips >= vehicle->max_trips) return AR_STATUS_INVALID_ARG;
+    }
+    if (ctx->hard_loading && !sg_loading_insertion_ok(ctx, sol, request_id, vehicle_id, pos, new_trip))
+        return AR_STATUS_INVALID_ARG;
+
     /* Shift route_request_trip_start alongside route_requests */
     if (sol->route_request_trip_start) {
         uint8_t *ts = sol->route_request_trip_start + (size_t)vehicle_id * sol->route_stride;
         if (pos < old_len) {
             memmove(&ts[pos + 1], &ts[pos], (size_t)(old_len - pos) * sizeof(uint8_t));
         }
-        ts[pos] = 0;  /* Default: not a new trip start. Caller sets if needed. */
+        ts[pos] = new_trip ? 1 : 0;  /* Default: not a new trip start. Caller sets if needed. */
     }
 
     if (pos < old_len) {
@@ -3211,6 +3237,7 @@ ARStatus sg_route_apply_insertion(const SGContext *ctx, SGRouteSolution *sol,
             stop_insert_pos++;
         }
 
+        emitted_stops[0].trip_start = new_trip ? 1 : 0;
         if (emitted_count == 1) {
             /* Delivery-only */
             if (!sg_route_splice_stop(ctx, sol, vehicle_id, stop_insert_pos, &emitted_stops[0])) {
@@ -3280,6 +3307,7 @@ ARStatus sg_route_apply_pd_insertion(const SGContext *ctx, SGRouteSolution *sol,
     if (ctx->requests[request_id].kind != SG_REQUEST_KIND_PICKUP_DELIVERY) {
         return AR_STATUS_INVALID_ARG;
     }
+    if (ctx->hard_loading) return AR_STATUS_INVALID_ARG;
     /* Eligibility chokepoint (see sg_route_apply_insertion). */
     if (request_id < ctx->num_requests &&
         !sg_vehicle_can_serve(ctx, vehicle_id, request_id)) {

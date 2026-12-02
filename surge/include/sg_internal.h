@@ -18,6 +18,7 @@
 #include "../src/sg_time_budget.h"
 #include "../src/sg_neighbor.h"
 #include "../src/sg_profile_matrix.h"
+#include "../src/sg_axle.h"
 
 /* Construction method enum for pluggable heuristics */
 typedef enum {
@@ -403,6 +404,9 @@ typedef struct {
         double  *capacity;      /* [dim_count], NULL = unlimited. Owned. */
     } compartments[SG_MAX_COMPARTMENTS_PER_VEHICLE];
     uint8_t num_compartments;   /* 0..8 */
+    SGLoadingVehicle *loading; /* owned by master; immutable in worker clones */
+    SGAxleProfile *axles;
+    char loading_profile_sha256[65];
 } SGVehicleRecord;
 
 typedef struct {
@@ -453,9 +457,39 @@ typedef struct {
     uint16_t num_prec_before;
     uint32_t *precedence_after;        /* [num_prec_after] request IDs that must start after me */
     uint16_t num_prec_after;
+    SGLoadingUnit *loading_units;
+    SGAxleSignedInterval *loading_cg;
+    uint32_t loading_count;
+    uint8_t has_loading_units;
 } SGRequestRecord;
 
+typedef struct SGLoadingCache SGLoadingCache;
+typedef struct SGLoadingV2Cache SGLoadingV2Cache;
+
+#ifdef SG_LOADING_PROFILE
+typedef struct {
+    uint64_t round_calls, cache_hits, checker_calls, checker_ns;
+    uint64_t insertion_calls, insertion_ns;
+} SGLoadingProfile;
+#endif
+
 struct SGContext {
+#ifdef SG_LOADING_PROFILE
+    SGLoadingProfile loading_profile;
+#endif
+    uint8_t hard_loading;
+    uint64_t loading_node_budget;
+    const _Atomic uint8_t *parent_cancel;
+    SGLoadingCache *loading_cache; /* worker-local, never shared between clones */
+    SGLoadingV2Config loading_v2;
+    SGLoadingV2Error loading_v2_error;
+    SGLoadingV2Cache *loading_v2_cache;
+    SGLoadingV2Report *loading_v2_committed_report;
+    uint8_t loading_v2_has_departure;
+    uint32_t loading_v2_departure_vehicle;
+    double loading_v2_departure;
+    SGLoadingShouldStop loading_v2_stop;
+    void *loading_v2_stop_data;
     SGConfig config;
     SGDemandSignConvention demand_sign_convention;
     uint32_t dimension_count;
@@ -1277,6 +1311,21 @@ int sg_route_eval_insertion(const SGContext *ctx, const SGRouteSolution *sol,
                             uint32_t request_id, uint32_t vehicle_id, uint32_t pos,
                             uint32_t *candidate_route, double *capacity_scratch,
                             double *score_out, double *new_route_distance_out);
+void sg_loading_invalidate(SGContext *ctx);
+void sg_loading_v2_report_invalidate(SGContext *ctx);
+void sg_loading_v2_clear_error(SGContext *ctx);
+int sg_loading_v2_apply_departure(const SGContext *ctx,uint32_t vehicle,double *time);
+SGStatus sg_loading_model_validate(SGContext *ctx);
+int sg_loading_stops_ok(const SGContext *ctx, uint32_t vehicle,
+                       const SGRouteStop *stops, uint32_t count);
+int sg_loading_insertion_ok(const SGContext *ctx, const SGRouteSolution *sol,
+    uint32_t request, uint32_t vehicle, uint32_t position, int new_trip);
+SGStatus sg_loading_round(const SGContext *ctx, uint32_t vehicle,
+    const SGRouteStop *stops, uint32_t count, uint32_t trip,
+    SGLoadingResult *result, uint32_t *requests, uint32_t *units);
+ARStatus sg_route_apply_insertion_mode(const SGContext *ctx, SGRouteSolution *sol,
+    uint32_t request_id, uint32_t vehicle_id, uint32_t pos,
+    double new_route_distance, int new_trip);
 ARStatus sg_route_apply_insertion(const SGContext *ctx, SGRouteSolution *sol,
                                   uint32_t request_id, uint32_t vehicle_id,
                                   uint32_t pos, double new_route_distance);
@@ -1436,6 +1485,8 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
 
 /* sg_validate.c */
 SGStatus sg_validate_plan_impl(SGContext *ctx, uint32_t num_routes, const SGPlanRoute *routes);
+SGStatus sg_validate_plan_impl_with_trips(SGContext *ctx, uint32_t num_routes,
+    const SGPlanRoute *routes, const uint8_t *const *trip_starts);
 
 /* sg_penalty.c */
 void sg_penalty_init_adaptive(SGPenaltyManager *mgr, double target_feasible,
@@ -1504,6 +1555,16 @@ int sg_concat_eval_cross_exchange(const SGContext *ctx, const SGRouteSolution *s
 int sg_concat_eval_2opt_intra(const SGContext *ctx, const SGRouteSolution *sol,
                                uint32_t v, uint32_t rev_start, uint32_t rev_end,
                                double *new_dist_out);
+
+/* Parent remains alive until every worker has joined. Cancellation never
+ * depends on progress reporting, wall limits or physical-loading mode. */
+static inline int sg_cancelled(const SGContext *ctx) {
+    return atomic_load_explicit(&ctx->cancel_requested, memory_order_relaxed) ||
+        (ctx->parent_cancel &&
+         atomic_load_explicit(ctx->parent_cancel, memory_order_relaxed));
+}
+
+SGStatus sg_cancel_result(SGContext *ctx, SGStatus status);
 
 /* sg_construct_cfrs.c */
 uint32_t sg_estimate_min_vehicles(const SGContext *ctx);

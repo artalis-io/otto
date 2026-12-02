@@ -7,6 +7,11 @@
 #include "sg_internal.h"
 #include "sh_json.h"
 #include "sg_api.h"
+#ifdef SG_HAS_THREADS
+#include "sg_parallel.h"
+#include "sh_pal.h"
+#endif
+#include "../src/sg_api_counts.h"
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -8069,6 +8074,125 @@ static void test_cancel_stops_early(void) {
     sg_free(ctx);
 }
 
+static void cancel_after_construction(const SGConvergenceEntry *entry, void *data) {
+    if (entry->phase == SG_PHASE_CONSTRUCTION) sg_cancel((SGContext *)data);
+}
+
+static void test_cancel_construction_skips_remaining_work(void) {
+    SGContext *ctx = make_config(100000, 42);
+    uint32_t depot;
+    add_depot_with_location(ctx, &depot, 0, 0);
+    add_vehicle_with_depot(ctx, depot, 0, 10000, 100);
+    for (int i = 0; i < 12; ++i)
+        add_delivery_request(ctx, i + 1, 0, 0, 10000, 0, -1);
+    sg_set_convergence_callback(ctx, cancel_after_construction, ctx);
+    assert(sg_solve(ctx) == SG_STATUS_LIMIT);
+    assert(ctx->stats.iterations == 0);
+    assert(ctx->final_solution);
+    assert(sg_route_solution_validate(ctx->final_solution, ctx));
+    double distance = ctx->final_solution->total_distance;
+    assert(sg_route_postprocess_reduce_vehicles(ctx, ctx->final_solution) == AR_STATUS_OK);
+    assert(sg_route_postprocess_reduce_vehicles_relaxed(ctx, ctx->final_solution, 1.20) == AR_STATUS_OK);
+    assert(sg_route_postprocess_ejection_reduce(ctx, ctx->final_solution) == AR_STATUS_OK);
+    assert(sg_route_postprocess_polish_distance(ctx, ctx->final_solution) == AR_STATUS_OK);
+    assert(sg_route_postprocess_intensify(ctx, ctx->final_solution) == AR_STATUS_OK);
+    assert(ctx->final_solution->total_distance == distance);
+    assert(sg_route_solution_validate(ctx->final_solution, ctx));
+    /* Cancellation does not poison the next solve or preserve a stale result. */
+    sg_set_convergence_callback(ctx, NULL, NULL);
+    ctx->config.max_iterations = 10;
+    SGStatus status = sg_solve(ctx);
+    assert(status == SG_STATUS_OK || status == SG_STATUS_LIMIT);
+    assert(!sg_cancelled(ctx));
+    assert(sg_route_solution_validate(ctx->final_solution, ctx));
+    sg_cancel(ctx);
+    assert(sg_cancel_result(ctx, SG_STATUS_ERROR) == SG_STATUS_ERROR);
+    assert(ctx->final_solution == NULL);
+    sg_free(ctx);
+}
+
+static void test_cancel_parent_and_unlimited_budget(void) {
+    SGContext *ctx = make_config(100000, 42);
+    uint32_t depot;
+    add_depot_with_location(ctx, &depot, 0, 0);
+    add_vehicle_with_depot(ctx, depot, 0, 10000, 100);
+    for (int i = 0; i < 12; ++i)
+        add_delivery_request(ctx, i + 1, 0, 0, 10000, 0, -1);
+    _Atomic uint8_t parent = 1;
+    ctx->parent_cancel = &parent;
+    ctx->config.max_time_seconds = 0;
+    assert(sg_solve(ctx) == SG_STATUS_LIMIT);
+    assert(ctx->stats.iterations == 0);
+    assert(ctx->final_solution && sg_route_solution_validate(ctx->final_solution, ctx));
+    SGBudgetProbe probe;
+    sg_budget_probe_init(&probe, &ctx->time_budget, 1);
+    assert(sg_budget_probe_expired(&probe));
+    atomic_store(&parent, 0);
+    sg_time_budget_init(&ctx->time_budget, 0, 0);
+    assert(!sg_time_budget_expired(&ctx->time_budget, 1e9));
+    ctx->parent_cancel = NULL;
+    sg_free(ctx);
+}
+
+#ifdef SG_HAS_THREADS
+/* Real cross-thread cancellation is part of the core sanitizer suite as well
+ * as the subprocess benchmark harness. No progress callback is installed. */
+typedef struct {
+    SGContext *ctx;
+    _Atomic int done;
+    int requested;
+} TestNativeCancel;
+
+static void *test_native_cancel_watcher(void *data) {
+    TestNativeCancel *c = data;
+    uint64_t start = sh_monotonic_ms();
+    while (!atomic_load(&c->done)) {
+        if (sh_monotonic_ms() - start >= 100) {
+            sg_cancel(c->ctx);
+            c->requested = 1;
+            break;
+        }
+        sh_sleep_ms(1);
+    }
+    return NULL;
+}
+
+static void test_native_cancel_all_entrypoints(void) {
+    for (int mode = 0; mode < 3; ++mode) {
+        SGContext *ctx = make_config(2000000000, 42);
+        ctx->config.max_time_seconds = 0;
+        ctx->config.segment_size = 1000000;
+        uint32_t depot;
+        add_depot_with_location(ctx, &depot, 0, 0);
+        for (int v = 0; v < 12; ++v)
+            add_vehicle_with_depot(ctx, depot, 0, 100000, 12);
+        for (int i = 0; i < 66; ++i)
+            add_delivery_request(ctx, i % 11 + 1, i / 11 + 1, 0, 100000, 0, -1);
+        TestNativeCancel cancel = {0};
+        cancel.ctx = ctx;
+        atomic_init(&cancel.done, 0);
+        ShThread thread;
+        assert(sh_thread_create(&thread, test_native_cancel_watcher, &cancel) == 0);
+        SGPopulationConfig pop = {0};
+        pop.num_threads = 8;
+        pop.num_generations = 3;
+        SGStatus status = mode == 0 ? sg_solve(ctx) : mode == 1 ?
+            sg_solve_parallel(ctx, 8) : sg_solve_population(ctx, &pop);
+        atomic_store(&cancel.done, 1);
+        sh_thread_join(&thread, NULL);
+        assert(cancel.requested);
+        assert(status == SG_STATUS_LIMIT || status == SG_STATUS_ERROR);
+        if (status == SG_STATUS_LIMIT) {
+            assert(ctx->final_solution);
+            assert(sg_route_solution_validate(ctx->final_solution, ctx));
+        } else {
+            assert(ctx->final_solution == NULL);
+        }
+        sg_free(ctx);
+    }
+}
+#endif
+
 static void test_cancel_api(void) {
     SGContext *ctx = sg_create();
     assert(ctx != NULL);
@@ -11825,6 +11949,57 @@ static void test_validate_plan_multiple_violations(void) {
     sg_free(ctx);
 }
 
+static void test_api_count_bounds(void) {
+    size_t total = 0;
+    assert(sg_api_count_add(&total, 0, sizeof(uint32_t)) == 0);
+    assert(sg_api_count_add(&total, 3, sizeof(uint32_t)) == 0);
+    assert(total == 3);
+    assert(sg_api_count_add(&total, UINT32_MAX, sizeof(uint32_t)) == -1);
+    assert(total == 3); /* Failed additions must not corrupt the accumulator. */
+    total = UINT32_MAX;
+    assert(sg_api_count_add(&total, 1, 1) == -1);
+    assert(total == UINT32_MAX);
+    total = 0;
+    assert(sg_api_count_add(&total, 2, SIZE_MAX) == -1);
+    assert(total == 0);
+    assert(sg_api_count_add(&total, 1, 0) == -1);
+    assert(sg_api_count_add(NULL, 1, 1) == -1);
+#if SIZE_MAX > UINT32_MAX
+    assert(sg_api_count_add(&total, (size_t)UINT32_MAX + 1, 1) == -1);
+#endif
+    assert(total == 0);
+    assert(sg_api_count_add(&total, UINT32_MAX, 1) == 0);
+    assert(total == UINT32_MAX);
+
+    /* Synthetic DOM lengths hit the real ingestion guards without allocating
+     * billions of items. They must be rejected before any array item is read. */
+    {
+        const char *json = "{\"initial_routes\":[{\"request_ids\":[]},{\"request_ids\":[]}]}";
+        int mode;
+        for (mode = 0; mode < 3; mode++) {
+            SHArena *arena = sh_arena_create(4096);
+            SGContext *ctx = sg_create();
+            ShJsonValue *root = NULL, *routes, *first, *second;
+            assert(arena && ctx);
+            assert(sh_json_parse(json, strlen(json), arena, &root) == SH_JSON_OK);
+            routes = sh_json_get(root, "initial_routes");
+            first = sh_json_get(sh_json_array_get(routes, 0), "request_ids");
+            second = sh_json_get(sh_json_array_get(routes, 1), "request_ids");
+            if (mode == 0) {
+                routes->u.array_val.count = SIZE_MAX;
+            } else if (mode == 1) {
+                first->u.array_val.count = SIZE_MAX;
+            } else {
+                first->u.array_val.count = (size_t)UINT32_MAX / 2 + 1;
+                second->u.array_val.count = (size_t)UINT32_MAX / 2 + 1;
+            }
+            assert(sg_api_build_model(ctx, root) == SG_STATUS_ERROR);
+            sg_free(ctx);
+            sh_arena_free(arena);
+        }
+    }
+}
+
 static void test_validate_plan_json(void) {
     const char *json =
         "{"
@@ -11833,10 +12008,10 @@ static void test_validate_plan_json(void) {
         "  \"vehicles\": [{\"start_depot_id\": 0, \"end_depot_id\": 0,"
         "    \"shift_early\": 0, \"shift_late\": 10000, \"capacity\": [100]}],"
         "  \"tasks\": ["
-        "    {\"type\": \"delivery\", \"x\": 10, \"y\": 0,"
+        "    {\"type\": \"delivery\", \"x\": 1234.567, \"y\": 0,"
         "     \"tw_early\": 0, \"tw_late\": 5000, \"service_seconds\": 60,"
         "     \"demand\": [-10]},"
-        "    {\"type\": \"delivery\", \"x\": 20, \"y\": 0,"
+        "    {\"type\": \"delivery\", \"x\": 2345.678, \"y\": 0,"
         "     \"tw_early\": 0, \"tw_late\": 5000, \"service_seconds\": 60,"
         "     \"demand\": [-10]}"
         "  ],"
@@ -11862,7 +12037,60 @@ static void test_validate_plan_json(void) {
     assert(strstr(resp, "\"status\":\"OK\"") != NULL ||
            strstr(resp, "\"status\": \"OK\"") != NULL);
 
+    /* Exercise the separate validation response writer, comparing JSON values
+     * to native validation getters rather than rounded display expectations. */
+    {
+        SHArena *arena = sh_arena_create(65536);
+        ShJsonValue *input = NULL, *output = NULL, *route, *stops, *stats_json;
+        SGContext *ctx = sg_create();
+        SGStats stats;
+        uint32_t tasks[] = {0, 1};
+        SGPlanRoute plan = {0};
+        uint32_t i;
+        assert(arena && ctx);
+        assert(sh_json_parse(json, strlen(json), arena, &input) == SH_JSON_OK);
+        assert(sg_api_build_model(ctx, input) == SG_STATUS_OK);
+        plan.vehicle_id = 0;
+        plan.task_ids = tasks;
+        plan.task_count = 2;
+        assert(sg_validate_plan(ctx, 1, &plan) == SG_STATUS_OK);
+        assert(sh_json_parse(resp, out_len, arena, &output) == SH_JSON_OK);
+        sg_get_stats(ctx, &stats);
+        stats_json = sh_json_get(output, "stats");
+        assert(sh_json_as_double(sh_json_get(stats_json, "total_distance"), -1) == stats.total_distance);
+        assert(sh_json_as_double(sh_json_get(stats_json, "total_cost"), -1) == stats.total_cost);
+        route = sh_json_array_get(sh_json_get(output, "routes"), 0);
+        assert(sh_json_as_double(sh_json_get(route, "distance"), -1) == sg_solution_get_route_distance(ctx, 0));
+        assert(sh_json_as_double(sh_json_get(route, "duration"), -1) == sg_solution_get_route_duration(ctx, 0));
+        stops = sh_json_get(route, "stops");
+        assert(sh_json_array_len(stops) == 2);
+        for (i = 0; i < 2; i++) {
+            SGSolutionStop stop;
+            ShJsonValue *serialized = sh_json_array_get(stops, i);
+            assert(sg_solution_get_route_stop(ctx, 0, i, &stop) == SG_STATUS_OK);
+            assert(sh_json_as_double(sh_json_get(serialized, "arrival"), -1) == stop.arrival);
+            assert(sh_json_as_double(sh_json_get(serialized, "service_start"), -1) == stop.service_start);
+            assert(sh_json_as_double(sh_json_get(serialized, "departure"), -1) == stop.departure);
+        }
+        sg_free(ctx);
+        sh_arena_free(arena);
+    }
+
     free(resp);
+
+    /* An empty route has no backing task buffer: it must not form NULL + 0. */
+    {
+        const char *ids = strstr(json, "[0, 1]");
+        char empty_route[4096];
+        int n;
+        assert(ids != NULL);
+        n = snprintf(empty_route, sizeof(empty_route), "%.*s[]%s",
+                     (int)(ids - json), json, ids + strlen("[0, 1]"));
+        assert(n > 0 && (size_t)n < sizeof(empty_route));
+        resp = sg_api_solve(empty_route, (size_t)n, &code, &out_len);
+        assert(resp != NULL && code == 200);
+        free(resp);
+    }
 }
 
 /* ===== Span Balancing Tests ===== */
@@ -19109,8 +19337,24 @@ static void test_travel_matrix_bounds(void) {
         free(resp);
     }
 }
+#include "test_loading_integration.h"
+#include "test_validation_oom.h"
 
 int main(void) {
+    RUN_TEST(test_loading_json_manual_rounds_and_errors);
+    RUN_TEST(test_loading_interrupted_checks_are_not_cached);
+    RUN_TEST(test_loading_preserves_other_hard_constraints);
+    RUN_TEST(test_loading_hgs_and_legacy);
+    RUN_TEST(test_loading_population_incoming_frozen_warm_start);
+    RUN_TEST(test_loading_unknown_never_publishes);
+    RUN_TEST(test_loading_manual_order_and_cache);
+    RUN_TEST(test_loading_bounded_cache_exact_keys);
+    RUN_TEST(test_loading_scalar_prefilter_never_certifies_loading);
+    RUN_TEST(test_loading_insertion_view_matches_materialization);
+    RUN_TEST(test_loading_multitrip_and_apply_boundary);
+    RUN_TEST(test_loading_incomplete_and_unsupported_model);
+    RUN_TEST(test_validation_allocation_failure_never_publishes);
+    RUN_TEST(test_manual_validation_capacity_and_authority);
     printf("surge test suite\n");
     printf("================\n");
 
@@ -19368,6 +19612,11 @@ int main(void) {
     RUN_TEST(test_progress_callback_fires);
     RUN_TEST(test_cancel_stops_early);
     RUN_TEST(test_cancel_api);
+    RUN_TEST(test_cancel_construction_skips_remaining_work);
+    RUN_TEST(test_cancel_parent_and_unlimited_budget);
+#ifdef SG_HAS_THREADS
+    RUN_TEST(test_native_cancel_all_entrypoints);
+#endif
 
     /* JSON API */
     RUN_TEST(test_json_api_health);
@@ -19479,6 +19728,7 @@ int main(void) {
     RUN_TEST(test_validate_plan_unassigned);
     RUN_TEST(test_validate_plan_multiple_violations);
     RUN_TEST(test_validate_plan_json);
+    RUN_TEST(test_api_count_bounds);
 
     /* Initial vehicle load */
     RUN_TEST(test_initial_load_api);
@@ -19731,9 +19981,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 497);
+    assert(tests_run == 515);
 #else
-    assert(tests_run == 473);
+    assert(tests_run == 490);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

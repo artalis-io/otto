@@ -591,6 +591,8 @@ void sg_route_build_segments(const SGContext *ctx, SGRouteSolution *sol,
  * no global time brackets (so sg_travel_dist == sg_travel for distances).
  */
 static int sg_concat_filter_applicable(const SGContext *ctx, uint32_t v) {
+    /* Scalar distance prefilter only: callers must still validate the complete
+     * ordered candidate, including physical loading, before accepting it. */
     if (ctx->has_pd_requests) return 0;
     if (!sg_vehicle_has_timing_segments(ctx, v)) return 0;
     if (ctx->vehicles[v].flexible_departure) return 0;  /* duty needs the full check */
