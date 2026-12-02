@@ -324,6 +324,7 @@ typedef struct {
     double start_time;
     double *distance_matrix;  /* [num_locations^2] or NULL */
     double *duration_matrix;  /* [num_locations^2], required */
+    uint32_t location_count;  /* side of both matrices; must equal num_locations */
 } SGTravelTimeBracket;
 
 typedef struct {
@@ -336,6 +337,7 @@ typedef struct {
     uint8_t has_duration_matrix;
     uint8_t has_speed_profile;
     uint8_t has_time_brackets;           /* fast-path flag */
+    uint32_t matrix_location_count;      /* side of distance/duration_matrix */
 } SGTravelProfile;
 
 typedef struct {
@@ -463,6 +465,7 @@ struct SGContext {
     SGTaskRecord *tasks;
     double *zone_distance_matrix;
     uint32_t num_locations;
+    uint32_t travel_matrix_locations;  /* side of travel_*_matrix; must equal num_locations */
     double *location_coords;           /* [num_locations * 2]: x,y pairs */
     double *travel_distance_matrix;    /* [num_locations * num_locations] row-major */
     double *travel_duration_matrix;    /* [num_locations * num_locations] row-major */
@@ -637,6 +640,7 @@ int sg_priority_policy_valid(SGPriorityRemovalPolicy policy);
 int sg_demand_sign_convention_valid(SGDemandSignConvention convention);
 void sg_zone_matrix_clear(SGContext *ctx);
 int sg_task_ready_for_model(const SGTaskRecord *task);
+int sg_travel_matrices_match(const SGContext *ctx);
 SGStatus sg_prepare_travel(SGContext *ctx);
 int sg_request_representative_location(const SGContext *ctx, uint32_t request_id,
                                         uint32_t *location_id_out);

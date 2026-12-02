@@ -18695,6 +18695,23 @@ static void test_shared_drop_off_is_identity(void) {
         sg_free(ctx);
     }
     assert(dist[0] == dist[1] && durn[0] == durn[1] && stops[0] == stops[1] && unassigned[0] == unassigned[1]);
+
+    /* The flag follows set and clear: clearing one member keeps it on while
+       another grouped task remains; clearing the last switches it off. */
+    {
+        SGContext *ctx = sd_make_ctx(3, dur, 500, 7);
+        uint32_t ra = sd_add_delivery(ctx, 1, 0, 40000, 1200, 0);
+        uint32_t rb = sd_add_delivery(ctx, 1, 0, 40000, 1200, 0);
+        uint32_t a = ctx->requests[ra].delivery_task_id;
+        uint32_t b = ctx->requests[rb].delivery_task_id;
+        assert(!ctx->has_service_groups);
+        assert(sg_task_set_service_group(ctx, a, 5) == SG_STATUS_OK && ctx->has_service_groups);
+        assert(sg_task_set_service_group(ctx, b, 5) == SG_STATUS_OK && ctx->has_service_groups);
+        assert(sg_task_set_service_group(ctx, a, 0) == SG_STATUS_OK && ctx->has_service_groups);
+        assert(sg_task_set_service_group(ctx, b, 0) == SG_STATUS_OK && !ctx->has_service_groups);
+        assert(sg_task_set_service_group(ctx, b, 0) == SG_STATUS_OK && !ctx->has_service_groups);
+        sg_free(ctx);
+    }
 }
 
 /* The O(1) cached insertion check must agree with the full sequence check at
@@ -19003,6 +19020,78 @@ static void test_tw_sorted_construction_new_trip(void) {
     }
 }
 
+/* ---------- travel matrix bounds ---------- */
+
+/* Every travel lookup indexes [from * num_locations + to]; a matrix of any
+   other side must be refused before it is read. Builds 3 locations with one
+   delivery; `side` is the matrix side handed to the setter under test. */
+static SGContext *tb_make(uint32_t side, int which) {
+    double m[16];
+    uint32_t i, v;
+    SGContext *ctx = make_config(50, 1);
+    sg_set_dimension_count(ctx, 1);
+    for (i = 0; i < 16; i++) m[i] = (i % 5 == 0) ? 0.0 : 100.0;   /* zero diagonal for side 3 or 4 */
+    for (i = 0; i < 3; i++) {
+        uint32_t id = sg_add_location(ctx);
+        assert(sg_location_set_coords(ctx, id, (double)i, 0.0) == SG_STATUS_OK);
+    }
+    {
+        double full[9] = {0, 100, 100, 100, 0, 100, 100, 100, 0};
+        uint32_t depot = sg_add_depot(ctx);
+        assert(sg_depot_set_location_id(ctx, depot, 0) == SG_STATUS_OK);
+        /* the base matrix is correct unless the global matrix is under test */
+        assert(sg_set_travel_matrix(ctx, which == 0 ? side : 3, which == 0 ? m : full, which == 0 ? m : full) == SG_STATUS_OK);
+    }
+    v = sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 60, 0);
+    if (which == 1) {
+        uint32_t tp = sg_add_travel_profile(ctx);
+        assert(sg_travel_profile_set_matrices(ctx, tp, side, m, m) == SG_STATUS_OK);
+        assert(sg_vehicle_set_travel_profile(ctx, v, tp) == SG_STATUS_OK);
+    } else if (which == 2) {
+        assert(sg_set_travel_time_bracket(ctx, 0.0, side, m, m) == SG_STATUS_OK);
+    } else if (which == 3) {
+        uint32_t tp = sg_add_travel_profile(ctx);
+        assert(sg_travel_profile_add_time_bracket(ctx, tp, 0.0, side, m, m) == SG_STATUS_OK);
+        assert(sg_vehicle_set_travel_profile(ctx, v, tp) == SG_STATUS_OK);
+    }
+    return ctx;
+}
+
+static void test_travel_matrix_bounds(void) {
+    int which;
+    for (which = 0; which < 4; which++) {      /* global, profile, global bracket, profile bracket */
+        uint32_t side;
+        for (side = 2; side <= 4; side++) {
+            SGContext *ctx = tb_make(side, which);
+            SGStatus st = sg_solve(ctx);
+            if (side == 3) assert(st == SG_STATUS_OK && sg_get_unassigned(ctx) == 0);
+            else assert(st == SG_STATUS_INFEASIBLE);
+            sg_free(ctx);
+        }
+    }
+    {   /* a location added after a successful preparation re-arms the check */
+        SGContext *ctx = tb_make(3, 0);
+        assert(sg_prepare_travel(ctx) == SG_STATUS_OK);
+        assert(sg_add_location(ctx) != UINT32_MAX);
+        assert(sg_prepare_travel(ctx) == SG_STATUS_INFEASIBLE);
+        sg_free(ctx);
+    }
+    {   /* JSON: location_count smaller than the locations list */
+        const char *json =
+            "{\"config\":{\"max_iterations\":10},\"locations\":[{\"x\":0,\"y\":0},{\"x\":1,\"y\":0},{\"x\":2,\"y\":0}],"
+            "\"depots\":[{\"location_id\":0}],\"vehicles\":[{\"start_depot_id\":0,\"end_depot_id\":0,\"capacity\":[9]}],"
+            "\"tasks\":[{\"type\":\"delivery\",\"location_id\":2,\"tw_early\":0,\"tw_late\":9999,\"service_seconds\":60,\"demand\":[-1]}],"
+            "\"requests\":[{\"delivery_task_id\":0}],\"travel\":{\"location_count\":2,\"distances\":[0,1,1,0],\"durations\":[0,1,1,0]}}";
+        int code = 0;
+        size_t len = 0;
+        char *resp = sg_api_solve(json, strlen(json), &code, &len);
+        assert(resp != NULL);
+        assert(code != 200 || strstr(resp, "\"status\":\"OK\"") == NULL);
+        free(resp);
+    }
+}
+
 int main(void) {
     printf("surge test suite\n");
     printf("================\n");
@@ -19199,6 +19288,7 @@ int main(void) {
     RUN_TEST(test_flex_departure_validation);
     RUN_TEST(test_flex_departure_random);
     RUN_TEST(test_tw_sorted_construction_new_trip);
+    RUN_TEST(test_travel_matrix_bounds);
 
     /* Per-operator telemetry */
     RUN_TEST(test_operator_telemetry_basic);
@@ -19623,9 +19713,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 496);
+    assert(tests_run == 497);
 #else
-    assert(tests_run == 472);
+    assert(tests_run == 473);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

@@ -340,6 +340,7 @@ void sg_free(SGContext *ctx) {
     free(ctx->travel_duration_matrix);
     ctx->travel_duration_matrix = NULL;
     ctx->num_locations = 0;
+    ctx->travel_matrix_locations = 0;
     ctx->travel_callback = NULL;
     ctx->travel_callback_data = NULL;
     atomic_store(&ctx->travel_prepared, 0);
@@ -1067,7 +1068,14 @@ SGStatus sg_task_set_service_group(SGContext *ctx, uint32_t task_id, uint32_t se
         return SG_STATUS_INVALID_ARG;
     }
     ctx->tasks[task_id].service_group = service_group;
-    ctx->has_service_groups = 0;
+    if (service_group != 0) {
+        ctx->has_service_groups = 1;   /* O(1) on the common (setting) path */
+        return SG_STATUS_OK;
+    }
+    if (!ctx->has_service_groups) {
+        return SG_STATUS_OK;
+    }
+    ctx->has_service_groups = 0;       /* cleared one: rescan the rest */
     for (i = 0; i < ctx->num_tasks; i++) {
         if (ctx->tasks[i].service_group != 0) {
             ctx->has_service_groups = 1;
@@ -1325,8 +1333,9 @@ static SGStatus sg_validate_service_groups(SGContext *ctx) {
         return SG_STATUS_INFEASIBLE;
     }
     if (ctx->travel_callback || ctx->has_travel_time_brackets || ctx->has_travel_profiles ||
-        ctx->global_speed_profile_id > 0 || !ctx->travel_duration_matrix) {
-        sg_set_error(ctx, "service groups require a plain travel duration matrix");
+        ctx->global_speed_profile_id > 0 || !ctx->travel_duration_matrix ||
+        ctx->travel_matrix_locations != ctx->num_locations) {
+        sg_set_error(ctx, "service groups require a plain travel duration matrix over all locations");
         return SG_STATUS_INFEASIBLE;
     }
     for (v = 0; v < ctx->num_vehicles; v++) {
@@ -1687,6 +1696,7 @@ uint32_t sg_add_location(SGContext *ctx) {
     }
 
     ctx->location_coords = new_coords;
+    atomic_store(&ctx->travel_prepared, 0);   /* matrices must be re-checked against the new count */
     ctx->location_coords[id * 2] = 0.0;
     ctx->location_coords[id * 2 + 1] = 0.0;
     ctx->num_locations++;
@@ -1777,6 +1787,8 @@ SGStatus sg_set_travel_matrix(SGContext *ctx, uint32_t location_count,
     free(ctx->travel_duration_matrix);
     ctx->travel_distance_matrix = dist_copy;
     ctx->travel_duration_matrix = dur_copy;
+    ctx->travel_matrix_locations = location_count;
+    atomic_store(&ctx->travel_prepared, 0);   /* re-check sizes (sg_travel_matrices_match) */
     return SG_STATUS_OK;
 }
 
@@ -1925,6 +1937,8 @@ SGStatus sg_travel_profile_set_matrices(SGContext *ctx, uint32_t profile_id,
         tp->has_duration_matrix = 1;
     }
 
+    tp->matrix_location_count = location_count;
+    atomic_store(&ctx->travel_prepared, 0);
     return SG_STATUS_OK;
 }
 
@@ -2031,8 +2045,10 @@ SGStatus sg_set_travel_time_bracket(SGContext *ctx, double start_time,
     ctx->travel_time_brackets[insert_pos].start_time = start_time;
     ctx->travel_time_brackets[insert_pos].distance_matrix = dist_copy;
     ctx->travel_time_brackets[insert_pos].duration_matrix = dur_copy;
+    ctx->travel_time_brackets[insert_pos].location_count = location_count;
     ctx->num_travel_time_brackets++;
     ctx->has_travel_time_brackets = 1;
+    atomic_store(&ctx->travel_prepared, 0);
 
     return SG_STATUS_OK;
 }
@@ -2119,8 +2135,10 @@ SGStatus sg_travel_profile_add_time_bracket(SGContext *ctx, uint32_t profile_id,
     tp->time_brackets[insert_pos].start_time = start_time;
     tp->time_brackets[insert_pos].distance_matrix = dist_copy;
     tp->time_brackets[insert_pos].duration_matrix = dur_copy;
+    tp->time_brackets[insert_pos].location_count = location_count;
     tp->num_time_brackets++;
     tp->has_time_brackets = 1;
+    atomic_store(&ctx->travel_prepared, 0);
 
     return SG_STATUS_OK;
 }
@@ -2826,6 +2844,31 @@ static uint32_t sg_find_or_create_location(SGContext *ctx, double x, double y) {
     return loc;
 }
 
+/* Every travel lookup indexes a matrix as [from * num_locations + to], so each
+   matrix must have exactly num_locations rows and columns: a smaller one
+   would be read out of bounds, a larger one with the wrong stride. */
+int sg_travel_matrices_match(const SGContext *ctx) {
+    uint32_t i, b;
+    if ((ctx->travel_distance_matrix || ctx->travel_duration_matrix) &&
+        ctx->travel_matrix_locations != ctx->num_locations) {
+        return 0;
+    }
+    for (b = 0; b < ctx->num_travel_time_brackets; b++) {
+        if (ctx->travel_time_brackets[b].location_count != ctx->num_locations) return 0;
+    }
+    for (i = 0; i < ctx->num_travel_profiles; i++) {
+        const SGTravelProfile *tp = &ctx->travel_profiles[i];
+        if ((tp->has_distance_matrix || tp->has_duration_matrix) &&
+            tp->matrix_location_count != ctx->num_locations) {
+            return 0;
+        }
+        for (b = 0; b < tp->num_time_brackets; b++) {
+            if (tp->time_brackets[b].location_count != ctx->num_locations) return 0;
+        }
+    }
+    return 1;
+}
+
 SGStatus sg_prepare_travel(SGContext *ctx) {
     uint32_t i;
 
@@ -2900,10 +2943,15 @@ SGStatus sg_prepare_travel(SGContext *ctx) {
                     ctx->travel_duration_matrix[idx] = dist;
                 }
             }
+            ctx->travel_matrix_locations = n;
         }
     }
 
     /* Step 4: Validate */
+    if (!sg_travel_matrices_match(ctx)) {
+        sg_set_error(ctx, "travel matrix size does not match the %u locations", ctx->num_locations);
+        return SG_STATUS_INFEASIBLE;
+    }
     for (i = 0; i < ctx->num_depots; i++) {
         if (ctx->depots[i].has_location && ctx->depots[i].location_id >= ctx->num_locations) {
             return SG_STATUS_INFEASIBLE;
