@@ -202,6 +202,9 @@ typedef struct {
     uint8_t *pickup_seen;      /* num_requests */
     /* sg_route_sequence_feasible_distance */
     SGRouteStop *feas_stops;   /* stop_cap */
+    /* Candidate route for the flexible-departure insertion check; NULL when
+       no vehicle has a flexible departure */
+    SGRouteStop *flex_stops;   /* stop_cap */
     /* Local search (2opt*, cross-exchange, or-opt) */
     uint32_t *candidate_a;     /* route_stride */
     uint32_t *candidate_b;     /* route_stride */
@@ -260,6 +263,11 @@ typedef struct {
     /* Multi-trip */
     uint32_t *route_trip_count;          /* [num_vehicles] */
     uint8_t  *route_request_trip_start;  /* [num_vehicles * route_stride] — parallels route_requests */
+    /* Reporting cache for flexible departure, built on the first
+       sg_solution_get_route_stop call: [vehicle * stop_stride + stop] = waiting
+       absorbed before that stop. Separately allocated, never copied, freed by
+       sg_route_solution_reset, so it lives exactly as long as these stops. */
+    double   *report_flex_waited;
 
     /* Infeasible-space exploration: constraint violations */
     double violations[SG_PENALTY_COUNT];            /* per-type totals across all routes */

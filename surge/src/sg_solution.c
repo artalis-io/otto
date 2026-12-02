@@ -684,6 +684,8 @@ void sg_route_solution_reset(SGRouteSolution *sol) {
         return;
     }
 
+    free(sol->report_flex_waited);   /* never in the arena */
+
     if (sol->arena) {
         /* All arrays (including bootstrap) are in the arena — single free */
         sh_arena_free(sol->arena);
@@ -1759,9 +1761,10 @@ int sg_route_solution_size(const void *solution, void *user_ctx) {
 
 void sg_scratch_init(SGContext *ctx) {
     SGScratchBuffers *s;
-    uint32_t num_req, num_veh, stop_cap, route_stride;
+    uint32_t num_req, num_veh, stop_cap, route_stride, v;
     size_t total;
     SHArena *arena;
+    int any_flex = 0;
 
     if (!ctx) return;
     s = &ctx->scratch;
@@ -1774,6 +1777,12 @@ void sg_scratch_init(SGContext *ctx) {
     stop_cap = num_req * 2U;
     route_stride = num_req;
     s->stop_capacity = stop_cap;
+    for (v = 0; v < num_veh; v++) {
+        if (ctx->vehicles[v].flexible_departure && ctx->vehicles[v].max_duration_seconds > 0) {
+            any_flex = 1;
+            break;
+        }
+    }
 
     #define ALIGN8(x) (((x) + 7U) & ~(size_t)7U)
     total = 0;
@@ -1790,6 +1799,10 @@ void sg_scratch_init(SGContext *ctx) {
     total += ALIGN8((size_t)num_req * sizeof(uint8_t));
     /* feas_stops */
     total += ALIGN8((size_t)stop_cap * sizeof(SGRouteStop));
+    /* flex_stops */
+    if (any_flex) {
+        total += ALIGN8((size_t)stop_cap * sizeof(SGRouteStop));
+    }
     /* candidate_a, candidate_b */
     total += 2U * ALIGN8((size_t)route_stride * sizeof(uint32_t));
     /* exclusion_counts */
@@ -1829,6 +1842,9 @@ void sg_scratch_init(SGContext *ctx) {
     s->pickup_depart = (double *)sh_arena_alloc(arena, (size_t)num_req * sizeof(double));
     s->pickup_seen = (uint8_t *)sh_arena_alloc(arena, (size_t)num_req * sizeof(uint8_t));
     s->feas_stops = (SGRouteStop *)sh_arena_alloc(arena, (size_t)stop_cap * sizeof(SGRouteStop));
+    if (any_flex) {
+        s->flex_stops = (SGRouteStop *)sh_arena_alloc(arena, (size_t)stop_cap * sizeof(SGRouteStop));
+    }
     s->candidate_a = (uint32_t *)sh_arena_alloc(arena, (size_t)route_stride * sizeof(uint32_t));
     s->candidate_b = (uint32_t *)sh_arena_alloc(arena, (size_t)route_stride * sizeof(uint32_t));
     if (ctx->num_exclusion_groups > 0) {

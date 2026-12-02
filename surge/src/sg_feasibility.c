@@ -2206,15 +2206,17 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
        much waiting a later departure absorbs), so it is decided by the full
        sequence check, which is the one place that computes it. */
     if (vehicle->flexible_departure && vehicle->max_duration_seconds > 0) {
-        SGRouteStop stack_buf[64];
-        SGRouteStop *cand = stack_buf;
+        SGRouteStop *cand = ctx->scratch.flex_stops;
         uint32_t at = (next_stop_idx != UINT32_MAX) ? next_stop_idx : stop_len;
         uint32_t n = stop_len + new_stop_count, k;
         double cd = 0.0, duty = INFINITY;
-        int ok;
-        if (n > 64) {
+        int ok, owned = 0;
+        /* The solve-time scratch holds any route (stop_capacity covers every
+           request's stops); calls outside a solve allocate. */
+        if (!cand || n > ctx->scratch.stop_capacity) {
             cand = (SGRouteStop *)malloc((size_t)n * sizeof(SGRouteStop));
             if (!cand) return 0;
+            owned = 1;
         }
         if (at > 0) memcpy(cand, stops, (size_t)at * sizeof(SGRouteStop));
         for (k = 0; k < new_stop_count; k++) {
@@ -2223,7 +2225,7 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
         }
         if (stop_len > at) memcpy(cand + at + new_stop_count, stops + at, (size_t)(stop_len - at) * sizeof(SGRouteStop));
         ok = sg_route_stop_sequence_check(ctx, vehicle_id, cand, n, &cd, &duty);
-        if (cand != stack_buf) free(cand);
+        if (owned) free(cand);
         if (!ok) {
             if (!pen_enabled || ctx->config.hard_max_duration ||
                 !(duty > (double)vehicle->max_duration_seconds) || !isfinite(duty)) return 0;

@@ -18629,6 +18629,24 @@ static void test_shared_drop_validation(void) {
     assert(sg_validate_model(ctx) != SG_STATUS_OK);
     sg_free(ctx);
 
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* interleaved groups: valid */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 2, 0, 86400, 300, 4);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 2, 0, 86400, 300, 4);
+    assert(sg_validate_model(ctx) == SG_STATUS_OK);
+    sg_free(ctx);
+
+    ctx = sd_make_ctx(3, dur, 10, 1);              /* interleaved: 9 spans locations */
+    sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
+    sd_add_delivery(ctx, 1, 0, 86400, 600, 9);
+    sd_add_delivery(ctx, 2, 0, 86400, 600, 4);
+    sd_add_delivery(ctx, 2, 0, 86400, 600, 9);
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    assert(strstr(sg_get_last_error(ctx), "service group 9 spans locations") != NULL);
+    sg_free(ctx);
+
     ctx = sd_make_ctx(3, dur, 10, 1);              /* with setup classes */
     sd_add_vehicle(ctx, 0, 86400, 10.0, 0, 0);
     sd_add_delivery(ctx, 1, 0, 86400, 600, 9);

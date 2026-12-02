@@ -1322,8 +1322,21 @@ static SGStatus sg_validate_flexible_departure(SGContext *ctx) {
 
 /* Shared drops (sg_shared_drop_credit) are exact only under the conditions
    below; anything else is refused rather than approximated. */
+typedef struct {
+    uint32_t group;
+    uint32_t task;
+} SGGroupMember;
+
+static int sg_group_member_cmp(const void *a, const void *b) {
+    const SGGroupMember *x = (const SGGroupMember *)a;
+    const SGGroupMember *y = (const SGGroupMember *)b;
+    if (x->group != y->group) return x->group < y->group ? -1 : 1;
+    return x->task < y->task ? -1 : (x->task > y->task ? 1 : 0);
+}
+
 static SGStatus sg_validate_service_groups(SGContext *ctx) {
-    uint32_t i, j, v;
+    uint32_t i, j, v, n = 0;
+    SGGroupMember *members;
 
     if (!ctx->has_service_groups) {
         return SG_STATUS_OK;
@@ -1361,19 +1374,46 @@ static SGStatus sg_validate_service_groups(SGContext *ctx) {
             sg_set_error(ctx, "task %u: service group location needs zero self travel", i);
             return SG_STATUS_INFEASIBLE;
         }
-        for (j = i + 1; j < ctx->num_tasks; j++) {
-            const SGTaskRecord *b = &ctx->tasks[j];
-            if (b->service_group != a->service_group) continue;
+        n++;
+    }
+    /* Members of one group must share location and service_seconds. Sorting
+       by (group, task) puts each group in a run, checked against its first
+       (lowest-numbered) member: O(T log T) instead of all pairs. */
+    if (n < 2) {
+        return SG_STATUS_OK;
+    }
+    members = (SGGroupMember *)malloc((size_t)n * sizeof(SGGroupMember));
+    if (!members) {
+        sg_set_error(ctx, "out of memory validating service groups");
+        return SG_STATUS_OUT_OF_MEMORY;
+    }
+    for (i = 0, j = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].service_group != 0) {
+            members[j].group = ctx->tasks[i].service_group;
+            members[j].task = i;
+            j++;
+        }
+    }
+    qsort(members, n, sizeof(SGGroupMember), sg_group_member_cmp);
+    for (i = 0; i < n; i = j) {
+        const SGTaskRecord *a = &ctx->tasks[members[i].task];
+        for (j = i + 1; j < n && members[j].group == members[i].group; j++) {
+            const SGTaskRecord *b = &ctx->tasks[members[j].task];
+            const char *what = NULL;
             if (b->location_id != a->location_id) {
-                sg_set_error(ctx, "tasks %u and %u: service group %u spans locations", i, j, a->service_group);
-                return SG_STATUS_INFEASIBLE;
+                what = "spans locations";
+            } else if (b->service_seconds != a->service_seconds) {
+                what = "has differing service_seconds";
             }
-            if (b->service_seconds != a->service_seconds) {
-                sg_set_error(ctx, "tasks %u and %u: service group %u has differing service_seconds", i, j, a->service_group);
+            if (what) {
+                sg_set_error(ctx, "tasks %u and %u: service group %u %s",
+                             members[i].task, members[j].task, members[i].group, what);
+                free(members);
                 return SG_STATUS_INFEASIBLE;
             }
         }
     }
+    free(members);
     return SG_STATUS_OK;
 }
 
@@ -3185,6 +3225,56 @@ uint32_t sg_solution_get_route_stop_count(const SGContext *ctx, uint32_t route_i
     return ctx->final_solution->route_stop_lengths[vid];
 }
 
+/* Flexible-departure reporting. A route that left `delay` after its earliest
+   departure moves each event by max(0, delay - waiting absorbed before it).
+   sg_report_stop_wait is the waiting at one stop; sg_report_flex_prefix walks
+   stops 0..upto and returns the waiting absorbed before `upto` (including a
+   reload gap at its own trip start), writing every prefix into out[] when
+   given. sg_report_flex_cache keeps those prefixes on the final solution so
+   reading a whole route is linear instead of quadratic. */
+static double sg_report_stop_wait(const SGContext *ctx, const SGRouteStop *stops, uint32_t j) {
+    const SGRouteStop *t = &stops[j];
+    uint32_t prev_req = (j > 0 && !t->trip_start) ? stops[j - 1U].request_id : UINT32_MAX;
+    double w = t->service_start - (t->arrival + sg_setup_time_between(ctx, prev_req, t->request_id));
+    return w > 0.0 ? w : 0.0;
+}
+
+static double sg_report_flex_prefix(const SGContext *ctx, const SGVehicleRecord *veh,
+                                    const SGRouteStop *stops, uint32_t upto, double *out) {
+    double waited = 0.0;
+    uint32_t j;
+    for (j = 0; j <= upto; j++) {
+        const SGRouteStop *t = &stops[j];
+        if (j > 0 && t->trip_start) {
+            double snap = t->trip_depot_depart - (t->trip_depot_return + (double)veh->trip_reload_seconds);
+            if (snap > 0.0) waited += snap;
+        }
+        if (out) out[j] = waited;
+        if (j < upto) waited += sg_report_stop_wait(ctx, stops, j);
+    }
+    return waited;
+}
+
+static const double *sg_report_flex_cache(const SGContext *ctx) {
+    /* The cache belongs to the solution, which ctx points to but does not
+       own as const: building it changes no observable state. */
+    SGRouteSolution *sol = ctx->final_solution;
+    uint32_t v;
+    if (sol->report_flex_waited) return sol->report_flex_waited;
+    if (sol->stop_stride == 0 || (size_t)sol->num_vehicles > SIZE_MAX / sizeof(double) / sol->stop_stride) {
+        return NULL;
+    }
+    sol->report_flex_waited = (double *)malloc((size_t)sol->num_vehicles * sol->stop_stride * sizeof(double));
+    if (!sol->report_flex_waited) return NULL;
+    for (v = 0; v < sol->num_vehicles && v < ctx->num_vehicles; v++) {
+        uint32_t len = sol->route_stop_lengths[v];
+        if (len == 0 || !ctx->vehicles[v].flexible_departure) continue;
+        sg_report_flex_prefix(ctx, &ctx->vehicles[v], sg_route_vehicle_stop_ptr_const(sol, v), len - 1U,
+                              sol->report_flex_waited + (size_t)v * sol->stop_stride);
+    }
+    return sol->report_flex_waited;
+}
+
 SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
                                      uint32_t stop_index, SGSolutionStop *stop_out) {
     uint32_t vid;
@@ -3236,25 +3326,20 @@ SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
         ctx->final_solution->route_depot_depart) {
         const SGVehicleRecord *veh = &ctx->vehicles[vid];
         double earliest = veh->has_shift_time_window ? (double)veh->shift_early : 0.0;
-        double delay, waited = 0.0, wait_here = 0.0;
-        uint32_t j, prev_req = UINT32_MAX;
+        double delay, waited, wait_here;
         if (veh->has_depots && veh->start_depot_id < ctx->num_depots && !veh->open_start) {
             const SGDepotRecord *sd = &ctx->depots[veh->start_depot_id];
             if (sd->has_time_window && earliest < (double)sd->tw_early) earliest = (double)sd->tw_early;
         }
         delay = ctx->final_solution->route_depot_depart[vid] - earliest;
         if (delay > 0.0) {
-            for (j = 0; j <= stop_index; j++) {
-                const SGRouteStop *t = &stops[j];
-                if (j > 0 && t->trip_start) {
-                    double snap = t->trip_depot_depart - (t->trip_depot_return + (double)veh->trip_reload_seconds);
-                    if (snap > 0.0) waited += snap;
-                    prev_req = UINT32_MAX;
-                }
-                wait_here = t->service_start - (t->arrival + sg_setup_time_between(ctx, prev_req, t->request_id));
-                if (wait_here < 0.0) wait_here = 0.0;
-                if (j < stop_index) waited += wait_here;
-                prev_req = t->request_id;
+            const double *cache = sg_report_flex_cache(ctx);
+            wait_here = sg_report_stop_wait(ctx, stops, stop_index);
+            if (cache) {
+                waited = cache[(size_t)vid * ctx->final_solution->stop_stride + stop_index];
+            } else {
+                /* No memory for the cache: the same prefix, walked for this stop. */
+                waited = sg_report_flex_prefix(ctx, veh, stops, stop_index, NULL);
             }
             {
                 double arr_shift = delay - waited > 0.0 ? delay - waited : 0.0;
