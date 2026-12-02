@@ -18495,11 +18495,19 @@ static uint32_t sd_replay_and_check(SGContext *ctx, const double *dur, uint32_t 
         uint32_t n = sg_solution_get_route_stop_count(ctx, ri);
         uint32_t k, prev_loc = 0, prev_trip = 0;
         double depot_depart = veh->has_shift_time_window ? (double)veh->shift_early : 0.0;
-        double t = depot_depart;            /* physical time at prev_loc, ready to leave */
+        double t;                           /* physical time at prev_loc, ready to leave */
         double prev_start = 0.0;
         const SGTaskRecord *prev_task = NULL;
         SGSolutionStop prev_stop;
         if (n == 0) continue;
+        if (veh->flexible_departure) {      /* may leave later, never earlier */
+            SGSolutionStop first;
+            assert(sg_solution_get_route_stop(ctx, ri, 0, &first) == SG_STATUS_OK);
+            double d = first.arrival - dur[(size_t)ctx->tasks[first.task_id].location_id];
+            assert(d >= depot_depart - tol);
+            depot_depart = d;
+        }
+        t = depot_depart;
         for (k = 0; k < n; k++) {
             SGSolutionStop s;
             const SGTaskRecord *task;
@@ -18537,6 +18545,7 @@ static uint32_t sd_replay_and_check(SGContext *ctx, const double *dur, uint32_t 
         t = prev_stop.departure + dur[(size_t)prev_loc * loc_count + 0];
         assert(fabs(sg_solution_get_route_duration(ctx, ri) - (t - depot_depart)) < tol);
         if (veh->has_shift_time_window) assert(t <= (double)veh->shift_late + tol);
+        if (veh->max_duration_seconds > 0) assert(t - depot_depart <= (double)veh->max_duration_seconds + tol);
     }
     assert(served + sg_get_unassigned(ctx) == ctx->num_requests);
     return served;
@@ -18780,39 +18789,217 @@ static void test_shared_drop_random_replay(void) {
     assert(drops_seen > 50);   /* the rule was actually exercised */
 }
 
+/* ---------- flexible departure ---------- */
+
+static uint32_t fx_add_vehicle(SGContext *ctx, int32_t shift_early, int32_t shift_late, double capacity,
+                               int multi_trip, int32_t reload, int32_t max_duration, int flexible) {
+    uint32_t v = sd_add_vehicle(ctx, shift_early, shift_late, capacity, multi_trip, reload);
+    if (max_duration > 0) assert(sg_vehicle_set_max_duration(ctx, v, max_duration) == SG_STATUS_OK);
+    if (flexible) assert(sg_vehicle_set_flexible_departure(ctx, v, true) == SG_STATUS_OK);
+    return v;
+}
+
+/* Independent reference: simulate a served route (same stops and trips) from a
+   given departure; single windows, shared drops, reloads. Returns the return
+   time, or -1 when some window or the shift end is missed. */
+static double fx_simulate(SGContext *ctx, uint32_t ri, const double *dur, uint32_t L, int32_t reload, double depart) {
+    uint32_t n = sg_solution_get_route_stop_count(ctx, ri), k, prev_loc = 0, prev_trip = 0;
+    const SGVehicleRecord *veh = &ctx->vehicles[sg_solution_get_route_vehicle_id(ctx, ri)];
+    const SGTaskRecord *prev_task = NULL;
+    double t = depart, prev_start = 0.0;
+    for (k = 0; k < n; k++) {
+        SGSolutionStop s;
+        const SGTaskRecord *task;
+        double arrival, start;
+        sg_solution_get_route_stop(ctx, ri, k, &s);
+        task = &ctx->tasks[s.task_id];
+        if (prev_task) {
+            int same = s.trip_index == prev_trip && task->service_group != 0 && task->service_group == prev_task->service_group;
+            t = same ? prev_start : prev_start + (double)prev_task->service_seconds;
+        }
+        if (k > 0 && s.trip_index != prev_trip) { t += dur[(size_t)prev_loc * L] + (double)reload; prev_loc = 0; }
+        arrival = t + dur[(size_t)prev_loc * L + task->location_id];
+        start = arrival > (double)task->tw_early ? arrival : (double)task->tw_early;
+        if (start > (double)task->tw_late + 1e-9) return -1.0;
+        prev_task = task; prev_start = start; prev_trip = s.trip_index; prev_loc = task->location_id;
+    }
+    t = prev_start + (double)prev_task->service_seconds + dur[(size_t)prev_loc * L];
+    if (veh->has_shift_time_window && t > (double)veh->shift_late + 1e-9) return -1.0;
+    return t;
+}
+
+/* Brute force over departures (5 s grid): the reported duty must be the
+   shortest one achievable for that route, within the grid step. */
+static void fx_check_min_duty(SGContext *ctx, const double *dur, uint32_t L, int32_t reload) {
+    uint32_t ri;
+    for (ri = 0; ri < sg_solution_get_route_count(ctx); ri++) {
+        const SGVehicleRecord *veh = &ctx->vehicles[sg_solution_get_route_vehicle_id(ctx, ri)];
+        double e0 = (double)veh->shift_early, best = INFINITY, d;
+        if (sg_solution_get_route_stop_count(ctx, ri) == 0) continue;
+        for (d = e0; d <= (double)veh->shift_late; d += 5.0) {
+            double r = fx_simulate(ctx, ri, dur, L, reload, d);
+            if (r < 0.0) break;          /* later departures only get later */
+            if (r - d < best) best = r - d;
+        }
+        if (!veh->flexible_departure) best = fx_simulate(ctx, ri, dur, L, reload, e0) - e0;
+        assert(isfinite(best));
+        assert(fabs(sg_solution_get_route_duration(ctx, ri) - best) <= 5.0 + 1e-6);
+    }
+}
+
+/* Waiting at the first stop is absorbed by leaving later: the 30-minute duty
+   limit holds only with a flexible departure. */
+static void test_flex_departure_absorbs_wait(void) {
+    const double dur[4] = {0, 600, 600, 0};
+    int flex;
+    for (flex = 0; flex <= 1; flex++) {
+        SGContext *ctx = sd_make_ctx(2, dur, 200, 42);
+        fx_add_vehicle(ctx, 0, 86400, 10.0, 0, 0, 1900, flex);
+        sd_add_delivery(ctx, 1, 7200, 9000, 600, 0);
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        assert(sg_get_unassigned(ctx) == (flex ? 0U : 1U));
+        if (flex) {
+            SGSolutionStop s;
+            sd_replay_and_check(ctx, dur, 2, 0);
+            fx_check_min_duty(ctx, dur, 2, 0);
+            assert(sg_solution_get_route_stop(ctx, 0, 0, &s) == SG_STATUS_OK);
+            assert(fabs(s.arrival - 7200) < 1e-9 && fabs(s.service_start - 7200) < 1e-9 && fabs(s.departure - 7800) < 1e-9);
+            assert(fabs(sg_solution_get_route_duration(ctx, 0) - 1800) < 1e-9);
+            assert(fabs(sg_solution_get_route_waiting(ctx, 0)) < 1e-9);
+        }
+        sg_free(ctx);
+    }
+}
+
+/* Leaving later must not break an earlier window: only 100 s of the later
+   stop's waiting can be absorbed when the first stop closes 100 s after
+   the earliest arrival. */
+static void test_flex_departure_keeps_windows(void) {
+    const double dur[9] = {0, 600, 600, 600, 0, 600, 600, 600, 0};
+    SGContext *ctx = sd_make_ctx(3, dur, 200, 42);
+    fx_add_vehicle(ctx, 0, 86400, 10.0, 0, 0, 0, 1);
+    sd_add_delivery(ctx, 1, 600, 700, 0, 0);
+    sd_add_delivery(ctx, 2, 7200, 9000, 0, 0);
+    assert(sg_solve(ctx) == SG_STATUS_OK);
+    assert(sg_get_unassigned(ctx) == 0);
+    sd_replay_and_check(ctx, dur, 3, 0);
+    fx_check_min_duty(ctx, dur, 3, 0);
+    /* depart 100, stop 1 at 700, stop 2 at 7200, back 7800 */
+    assert(fabs(sg_solution_get_route_duration(ctx, 0) - 7700) < 1e-9);
+    sg_free(ctx);
+}
+
+/* Disjunct windows: a stop served in its first window is not pushed past that
+   window's late bound (jumping to a later window is not considered, which can
+   only overstate duty). Fixed order A (windows 600-1000, 5000-9000) then B
+   (7200-9000): depart 400 later, A at 1000, B waits to 7200, back at 7800. */
+static void test_flex_departure_disjunct_windows(void) {
+    const double dur[9] = {0, 600, 600, 600, 0, 600, 600, 600, 0};
+    SGContext *ctx = sd_make_ctx(3, dur, 10, 42);
+    uint32_t ra, rb;
+    SGRouteStop st[2];
+    double dist = 0.0, duty = 0.0;
+    fx_add_vehicle(ctx, 0, 86400, 10.0, 0, 0, 0, 1);
+    ra = sd_add_delivery(ctx, 1, 600, 1000, 0, 0);
+    assert(sg_task_add_time_window(ctx, ctx->requests[ra].delivery_task_id, 5000, 9000) == SG_STATUS_OK);
+    rb = sd_add_delivery(ctx, 2, 7200, 9000, 0, 0);
+    assert(sg_validate_model(ctx) == SG_STATUS_OK);
+    assert(sg_prepare_travel(ctx) == SG_STATUS_OK);
+    memset(st, 0, sizeof(st));
+    st[0].request_id = ra; st[0].task_id = ctx->requests[ra].delivery_task_id;
+    st[1].request_id = rb; st[1].task_id = ctx->requests[rb].delivery_task_id;
+    assert(sg_route_stop_sequence_check(ctx, 0, st, 2, &dist, &duty));
+    assert(fabs(duty - (7800 - 400)) < 1e-9);
+    ctx->vehicles[0].flexible_departure = 0;
+    assert(sg_route_stop_sequence_check(ctx, 0, st, 2, &dist, &duty));
+    assert(fabs(duty - 7800) < 1e-9);
+    sg_free(ctx);
+}
+
+/* Refused combinations. */
+static void test_flex_departure_validation(void) {
+    const double dur[4] = {0, 600, 600, 0};
+    SGContext *ctx = sd_make_ctx(2, dur, 10, 1);
+    fx_add_vehicle(ctx, 0, 86400, 10.0, 0, 0, 3600, 1);
+    sd_add_delivery(ctx, 1, 0, 86400, 60, 0);
+    assert(sg_validate_model(ctx) == SG_STATUS_OK);
+    ctx->vehicles[0].cost_per_overtime = 1.0;
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    ctx->vehicles[0].cost_per_overtime = 0.0;
+    ctx->vehicles[0].open_start = 1;
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    ctx->vehicles[0].open_start = 0;
+    assert(sg_task_set_soft_time_window(ctx, 0, 0, 100, 1.0, 1.0) == SG_STATUS_OK);
+    assert(sg_validate_model(ctx) != SG_STATUS_OK);
+    sg_free(ctx);
+}
+
+/* Builds the randomised instance; features can be switched off for a control. */
+static SGContext *fx_random_instance(uint64_t seed, int features, double *dur, uint32_t *L_out) {
+    uint32_t L = 3 + (uint32_t)(seed % 4), i, j, n = 6 + (uint32_t)(seed % 8);
+    SGContext *ctx;
+    for (i = 0; i < L; i++)
+        for (j = 0; j < L; j++)
+            dur[i * L + j] = (i == j) ? 0.0 : 300.0 + (double)(((i + j) * 7919 + seed * 31) % 1200);
+    ctx = sd_make_ctx(L, dur, 400, seed);
+    fx_add_vehicle(ctx, 0, 40000, 3.0, 1, 600, 14400, features);
+    fx_add_vehicle(ctx, 1800, 40000, 4.0, 1, 600, 14400, features);
+    fx_add_vehicle(ctx, 0, 40000, 3.0, 0, 0, 14400, features && (seed % 2) == 0);
+    for (i = 0; i < n; i++) {
+        uint32_t loc = 1 + (uint32_t)((i * 5 + seed) % (L - 1));
+        int shared = (seed % 3 == 0) && (loc % 2) == 1;   /* same data either way */
+        int grouped = features && shared;
+        int32_t svc = shared ? 900 : 300 + (int32_t)((i * 131) % 1500);
+        int32_t early = (int32_t)((seed * 53 + i * 2777) % 25000);
+        int32_t late = early + 1200 + (int32_t)((i * 3331 + seed) % 6000);
+        sd_add_delivery(ctx, loc, early, late, svc, grouped ? loc : 0);
+    }
+    *L_out = L;
+    return ctx;
+}
+
+/* Randomised, multi-trip, with shared drops and a 4-hour duty limit: every
+   route replays exactly, keeps every window, and its duty is the shortest
+   achievable for its stops (brute force over departures). */
+static void test_flex_departure_random(void) {
+    uint64_t seed;
+    uint32_t served = 0, delayed = 0;
+    for (seed = 1; seed <= 50; seed++) {
+        double dur[49];
+        uint32_t L, ri;
+        SGContext *ctx = fx_random_instance(seed, 1, dur, &L);
+        assert(sg_solve(ctx) == SG_STATUS_OK);
+        served += sd_replay_and_check(ctx, dur, L, 600);
+        fx_check_min_duty(ctx, dur, L, 600);
+        for (ri = 0; ri < sg_solution_get_route_count(ctx); ri++) {
+            SGSolutionStop s;
+            const SGVehicleRecord *veh = &ctx->vehicles[sg_solution_get_route_vehicle_id(ctx, ri)];
+            if (sg_solution_get_route_stop_count(ctx, ri) == 0) continue;
+            sg_solution_get_route_stop(ctx, ri, 0, &s);
+            if (s.arrival - dur[ctx->tasks[s.task_id].location_id] > (double)veh->shift_early + 1.0) delayed++;
+        }
+        sg_free(ctx);
+    }
+    assert(served > 200);
+    assert(delayed > 20);   /* later departures were actually used */
+}
+
 /* Regression: the time-window-sorted construction applied a ranked position
-   with the new-trip flag still set (an out-of-range index), so plain
-   multi-trip instances failed with SG_STATUS_ERROR. */
+   with the new-trip flag still set (an out-of-range index), so a plain
+   multi-trip instance failed with SG_STATUS_ERROR. Both instances (features
+   on and off) must solve. */
 static void test_tw_sorted_construction_new_trip(void) {
     uint64_t seeds[2] = {21, 45};
-    int k;
-    for (k = 0; k < 2; k++) {
-        uint64_t seed = seeds[k];
-        uint32_t L = 3 + (uint32_t)(seed % 4), i, j, n = 6 + (uint32_t)(seed % 8);
-        double dur[49];
-        SGContext *ctx;
-        uint32_t v;
-        for (i = 0; i < L; i++)
-            for (j = 0; j < L; j++)
-                dur[i * L + j] = (i == j) ? 0.0 : 300.0 + (double)(((i + j) * 7919 + seed * 31) % 1200);
-        ctx = sd_make_ctx(L, dur, 400, seed);
-        v = sd_add_vehicle(ctx, 0, 40000, 3.0, 1, 600);
-        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
-        v = sd_add_vehicle(ctx, 1800, 40000, 4.0, 1, 600);
-        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
-        v = sd_add_vehicle(ctx, 0, 40000, 3.0, 0, 0);
-        assert(sg_vehicle_set_max_duration(ctx, v, 14400) == SG_STATUS_OK);
-        for (i = 0; i < n; i++) {
-            uint32_t loc = 1 + (uint32_t)((i * 5 + seed) % (L - 1));
-            int shared = (seed % 3 == 0) && (loc % 2) == 1;
-            int32_t svc = shared ? 900 : 300 + (int32_t)((i * 131) % 1500);
-            int32_t early = (int32_t)((seed * 53 + i * 2777) % 25000);
-            int32_t late = early + 1200 + (int32_t)((i * 3331 + seed) % 6000);
-            sd_add_delivery(ctx, loc, early, late, svc, 0);
+    int i, features;
+    for (i = 0; i < 2; i++) {
+        for (features = 0; features <= 1; features++) {
+            double dur[49];
+            uint32_t L;
+            SGContext *ctx = fx_random_instance(seeds[i], features, dur, &L);
+            assert(sg_solve(ctx) == SG_STATUS_OK);
+            sd_replay_and_check(ctx, dur, L, 600);
+            sg_free(ctx);
         }
-        assert(sg_solve(ctx) == SG_STATUS_OK);
-        sd_replay_and_check(ctx, dur, L, 600);
-        sg_free(ctx);
     }
 }
 
@@ -19006,6 +19193,11 @@ int main(void) {
     RUN_TEST(test_shared_drop_off_is_identity);
     RUN_TEST(test_shared_drop_cached_eval_agrees);
     RUN_TEST(test_shared_drop_random_replay);
+    RUN_TEST(test_flex_departure_absorbs_wait);
+    RUN_TEST(test_flex_departure_keeps_windows);
+    RUN_TEST(test_flex_departure_disjunct_windows);
+    RUN_TEST(test_flex_departure_validation);
+    RUN_TEST(test_flex_departure_random);
     RUN_TEST(test_tw_sorted_construction_new_trip);
 
     /* Per-operator telemetry */
@@ -19431,9 +19623,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 491);
+    assert(tests_run == 496);
 #else
-    assert(tests_run == 467);
+    assert(tests_run == 472);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

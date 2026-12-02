@@ -368,6 +368,7 @@ typedef struct {
     int32_t break_duration_seconds;     /* Duration of each mandatory break. */
     int32_t max_total_work_seconds;     /* 0 = disabled. Max cumulative work (driving+service) per route. */
     uint8_t has_break_policy;           /* 1 if break cycle is active */
+    uint8_t flexible_departure;         /* 1: may leave later than shift start to shorten duty */
 
     /* Multi-trip */
     uint32_t max_trips;            /* 0 = unlimited, 1 = default (no multi-trip) */
@@ -934,6 +935,61 @@ static inline double sg_task_snap_forward(const SGTaskRecord *task, double arriv
     }
 }
 
+/* Late bound of the window a service that starts at `start` is in (the
+   overall late bound when none contains it). */
+static inline double sg_task_window_late_at(const SGTaskRecord *task, double start) {
+    uint8_t n = task->num_time_windows;
+    if (n <= 1) return (double)task->tw_late;
+    {
+        uint8_t i;
+        const SGTimeWindow *w = task->time_windows;
+        for (i = 0; i < n; i++) {
+            if (start >= (double)w[i].early - 1e-9 && start <= (double)w[i].late + 1e-9) {
+                return (double)w[i].late;
+            }
+        }
+    }
+    return (double)task->tw_late;
+}
+
+/* Flexible departure. Leaving the depot later never helps a time window; it
+   only turns waiting into time not yet on duty. So the earliest-departure
+   schedule is kept for every window, reload and capacity check, and only the
+   duty is shortened by the delay the route can absorb:
+
+       delay = min(total waiting, min over checkpoints of
+                   (waiting before and at the checkpoint + its slack))
+
+   where a checkpoint is a stop (slack to the late bound of the window it is
+   served in), a depot departure (slack to the depot's late bound) or a depot
+   return (slack to the depot's / shift's late bound). Delaying by `delay`
+   moves each event by max(0, delay - waiting before it), so no checkpoint is
+   passed and the final return does not move. Exact for plain travel-time
+   matrices; sg_validate_model refuses the combinations where it is not.
+
+   Every pass that decides duty feeds the same accumulator in schedule order:
+   sg_flex_wait() for waiting, sg_flex_bound() for a checkpoint's slack. */
+typedef struct {
+    double waited;   /* waiting so far */
+    double cap;      /* min over checkpoints of waiting-so-far + slack */
+} SGDepartFlex;
+
+static inline void sg_flex_init(SGDepartFlex *f) {
+    f->waited = 0.0;
+    f->cap = INFINITY;
+}
+static inline void sg_flex_wait(SGDepartFlex *f, double wait) {
+    if (wait > 0.0) f->waited += wait;
+}
+static inline void sg_flex_bound(SGDepartFlex *f, double slack) {
+    double c = f->waited + (slack > 0.0 ? slack : 0.0);
+    if (c < f->cap) f->cap = c;
+}
+static inline double sg_flex_delay(const SGDepartFlex *f) {
+    double d = f->waited < f->cap ? f->waited : f->cap;
+    return d > 0.0 ? d : 0.0;
+}
+
 static inline double sg_task_snap_backward(const SGTaskRecord *task, double latest) {
     uint8_t n = task->num_time_windows;
     if (n <= 1) {
@@ -1195,6 +1251,13 @@ int sg_route_eval_pd_best_insertion_cached(
 int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
                                     const SGRouteStop *stops, uint32_t stop_count,
                                     double *distance_out);
+/* As sg_route_stop_sequence_feasible, also reporting the shortest achievable
+   duty (route duration with the best departure for a flexible-departure
+   vehicle, the fixed-start duration otherwise) and whether only the
+   max-duration limit was exceeded. min_duty_out may be NULL. */
+int sg_route_stop_sequence_check(const SGContext *ctx, uint32_t vehicle_id,
+                                 const SGRouteStop *stops, uint32_t stop_count,
+                                 double *distance_out, double *min_duty_out);
 int sg_route_sequence_feasible_distance(const SGContext *ctx, uint32_t vehicle_id,
                                         const uint32_t *request_ids, uint32_t request_count,
                                         double *distance_out, double *capacity_scratch);

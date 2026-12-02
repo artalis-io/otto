@@ -24,6 +24,7 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
     SGRouteBreak *breaks = NULL;
     uint32_t break_stride = 0;
     uint32_t i;
+    SGDepartFlex flex;
 
     if (!ctx || !sol || vehicle_id >= sol->num_vehicles) {
         return 0;
@@ -92,6 +93,10 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
     if (sol->route_depot_depart) {
         sol->route_depot_depart[vehicle_id] = depot_depart;
     }
+    sg_flex_init(&flex);
+    if (!vehicle->open_start && start_depot->has_time_window) {
+        sg_flex_bound(&flex, (double)start_depot->tw_late - depot_depart);
+    }
 
     prev_loc = vehicle->start_location_id;
     {
@@ -131,6 +136,9 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
             time_cursor += ret_dur;
 
             stop->trip_depot_return = time_cursor;
+            if (end_depot->has_time_window) {
+                sg_flex_bound(&flex, (double)end_depot->tw_late - time_cursor);
+            }
 
             /* Reload at depot — NOT work, resets break counter */
             time_cursor += (double)vehicle->trip_reload_seconds;
@@ -138,7 +146,11 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
 
             /* Snap to depot TW if needed */
             if (start_depot->has_time_window && time_cursor < (double)start_depot->tw_early) {
+                sg_flex_wait(&flex, (double)start_depot->tw_early - time_cursor);
                 time_cursor = (double)start_depot->tw_early;
+            }
+            if (start_depot->has_time_window) {
+                sg_flex_bound(&flex, (double)start_depot->tw_late - time_cursor);
             }
 
             stop->trip_depot_depart = time_cursor;
@@ -189,6 +201,8 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
         /* A shared drop's negative link is unloading given back, not waiting:
            the truck reached this member when the previous one started. */
         waiting += start - (stop->arrival + (setup < 0.0 ? setup : 0.0));
+        sg_flex_wait(&flex, start - (stop->arrival + setup));
+        sg_flex_bound(&flex, sg_task_window_late_at(task, start) - start);
 
         work_since_break += (double)task->service_seconds;
         total_work += (double)task->service_seconds;
@@ -247,6 +261,24 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
         sol->route_depot_return[vehicle_id] = vehicle->open_end ? 0.0 : time_cursor;
     }
 
+    /* Flexible departure: leave as late as the route absorbs (SGDepartFlex).
+       The stops keep the earliest-departure schedule; the reported departure,
+       duty and stop times use the delay (sg_solution_get_route_stop). */
+    if (vehicle->flexible_departure) {
+        double end_late = vehicle->has_shift_time_window ? (double)vehicle->shift_late : INFINITY;
+        double delay;
+        if (!vehicle->open_end && end_depot->has_time_window && (double)end_depot->tw_late < end_late) {
+            end_late = (double)end_depot->tw_late;
+        }
+        sg_flex_bound(&flex, end_late - time_cursor);
+        delay = sg_flex_delay(&flex);
+        depot_depart += delay;
+        waiting -= delay;   /* absorbed by leaving later */
+        if (sol->route_depot_depart) {
+            sol->route_depot_depart[vehicle_id] = depot_depart;
+        }
+    }
+
     /* Compute route duration */
     if (sol->route_duration) {
         sol->route_duration[vehicle_id] = time_cursor - depot_depart;
@@ -278,7 +310,9 @@ int sg_route_update_timing(const SGContext *ctx, SGRouteSolution *sol, uint32_t 
             latest_next = (double)end_depot->tw_late;
         }
     }
-    if (vehicle->max_duration_seconds > 0) {
+    /* A flexible departure's duty depends on the whole route, not a bound on
+       the return time; it is checked on candidate routes instead. */
+    if (vehicle->max_duration_seconds > 0 && !vehicle->flexible_departure) {
         double max_dur_bound = depot_depart + (double)vehicle->max_duration_seconds;
         if (max_dur_bound < latest_next) {
             latest_next = max_dur_bound;
@@ -582,6 +616,14 @@ double sg_cap_trip_excess(const SGContext *ctx, uint32_t vehicle_id,
 int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
                                     const SGRouteStop *stops, uint32_t stop_count,
                                     double *distance_out) {
+    return sg_route_stop_sequence_check(ctx, vehicle_id, stops, stop_count, distance_out, NULL);
+}
+
+int sg_route_stop_sequence_check(const SGContext *ctx, uint32_t vehicle_id,
+                                 const SGRouteStop *stops, uint32_t stop_count,
+                                 double *distance_out, double *min_duty_out) {
+    SGDepartFlex flex;
+    double flex_depart = 0.0;
     const SGVehicleRecord *vehicle;
     const SGDepotRecord *start_depot;
     const SGDepotRecord *end_depot;
@@ -876,6 +918,11 @@ int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
             goto done;
         }
     }
+    flex_depart = time_cursor;
+    sg_flex_init(&flex);
+    if (!vehicle->open_start && start_depot->has_time_window) {
+        sg_flex_bound(&flex, (double)start_depot->tw_late - time_cursor);
+    }
 
     prev_loc = vehicle->start_location_id;
     {
@@ -922,12 +969,19 @@ int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
                 }
             }
             time_cursor += ret_dur;
+            if (end_depot->has_time_window) {
+                sg_flex_bound(&flex, (double)end_depot->tw_late - time_cursor);
+            }
             /* Reload at depot (not work, resets break counter) */
             time_cursor += (double)vehicle->trip_reload_seconds;
             seq_work_since_break = 0.0;
             /* Snap to depot TW */
             if (start_depot->has_time_window && time_cursor < (double)start_depot->tw_early) {
+                sg_flex_wait(&flex, (double)start_depot->tw_early - time_cursor);
                 time_cursor = (double)start_depot->tw_early;
+            }
+            if (start_depot->has_time_window) {
+                sg_flex_bound(&flex, (double)start_depot->tw_late - time_cursor);
             }
             prev_loc = vehicle->start_location_id;
             prev_request_id_seq = UINT32_MAX;
@@ -967,6 +1021,8 @@ int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
         if (start > (double)task->tw_late + 1e-9) {
             goto done;
         }
+        sg_flex_wait(&flex, start - (time_cursor + setup));
+        sg_flex_bound(&flex, sg_task_window_late_at(task, start) - start);
 
         if (request->kind == SG_REQUEST_KIND_PICKUP_DELIVERY) {
             if (stop->is_pickup) {
@@ -1105,14 +1161,28 @@ int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
         goto done;
     }
 
-    /* Max duration check */
+    /* Max duration check. A flexible departure leaves as late as the route
+       absorbs (SGDepartFlex); its duty is measured from that departure. */
     {
         double depot_depart_t = vehicle->has_shift_time_window ? (double)vehicle->shift_early : 0.0;
+        double duty;
         if (!vehicle->open_start && start_depot->has_time_window && depot_depart_t < (double)start_depot->tw_early) {
             depot_depart_t = (double)start_depot->tw_early;
         }
+        duty = time_cursor - depot_depart_t;
+        if (vehicle->flexible_departure) {
+            double end_late = vehicle->has_shift_time_window ? (double)vehicle->shift_late : INFINITY;
+            if (!vehicle->open_end && end_depot->has_time_window && (double)end_depot->tw_late < end_late) {
+                end_late = (double)end_depot->tw_late;
+            }
+            sg_flex_bound(&flex, end_late - time_cursor);
+            duty = time_cursor - (flex_depart + sg_flex_delay(&flex));
+        }
+        if (min_duty_out) {
+            *min_duty_out = duty;
+        }
         if (vehicle->max_duration_seconds > 0 &&
-            (time_cursor - depot_depart_t) > (double)vehicle->max_duration_seconds + 1e-9) {
+            duty > (double)vehicle->max_duration_seconds + 1e-9) {
             goto done;
         }
     }
@@ -1141,7 +1211,7 @@ int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
             latest_next = (double)end_depot->tw_late;
         }
     }
-    if (vehicle->max_duration_seconds > 0) {
+    if (vehicle->max_duration_seconds > 0 && !vehicle->flexible_departure) {
         double depot_depart_t = vehicle->has_shift_time_window ? (double)vehicle->shift_early : 0.0;
         double max_dur_bound;
         if (!vehicle->open_start && start_depot->has_time_window && depot_depart_t < (double)start_depot->tw_early) {
@@ -1711,7 +1781,7 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
                     if (!pen_enabled) return 0;
                     ins_violations[SG_PENALTY_TIME_WARP] += cursor - (double)vehicle->shift_late;
                 }
-                if (vehicle->max_duration_seconds > 0) {
+                if (vehicle->max_duration_seconds > 0 && !vehicle->flexible_departure) {
                     const SGDepotRecord *sd = &ctx->depots[vehicle->start_depot_id];
                     double dd = vehicle->has_shift_time_window ? (double)vehicle->shift_early : 0.0;
                     if (!vehicle->open_start && sd->has_time_window && dd < (double)sd->tw_early) {
@@ -1745,7 +1815,7 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
                     if (!pen_enabled) return 0;
                     ins_violations[SG_PENALTY_TIME_WARP] += arrival_at_end - (double)vehicle->shift_late;
                 }
-                if (vehicle->max_duration_seconds > 0) {
+                if (vehicle->max_duration_seconds > 0 && !vehicle->flexible_departure) {
                     const SGDepotRecord *sd = &ctx->depots[vehicle->start_depot_id];
                     double dd = vehicle->has_shift_time_window ? (double)vehicle->shift_early : 0.0;
                     if (sd->has_time_window && dd < (double)sd->tw_early) {
@@ -2130,6 +2200,35 @@ int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *
     if (vehicle->max_distance > 0.0 && new_route_distance > vehicle->max_distance + 1e-9) {
         if (!pen_enabled) return 0;
         ins_violations[SG_PENALTY_DISTANCE] += new_route_distance - vehicle->max_distance;
+    }
+
+    /* Flexible departure: the duty depends on the whole candidate route (how
+       much waiting a later departure absorbs), so it is decided by the full
+       sequence check, which is the one place that computes it. */
+    if (vehicle->flexible_departure && vehicle->max_duration_seconds > 0) {
+        SGRouteStop stack_buf[64];
+        SGRouteStop *cand = stack_buf;
+        uint32_t at = (next_stop_idx != UINT32_MAX) ? next_stop_idx : stop_len;
+        uint32_t n = stop_len + new_stop_count, k;
+        double cd = 0.0, duty = INFINITY;
+        int ok;
+        if (n > 64) {
+            cand = (SGRouteStop *)malloc((size_t)n * sizeof(SGRouteStop));
+            if (!cand) return 0;
+        }
+        if (at > 0) memcpy(cand, stops, (size_t)at * sizeof(SGRouteStop));
+        for (k = 0; k < new_stop_count; k++) {
+            cand[at + k] = new_stops[k];
+            cand[at + k].trip_start = 0;   /* joins the trip it is inserted into */
+        }
+        if (stop_len > at) memcpy(cand + at + new_stop_count, stops + at, (size_t)(stop_len - at) * sizeof(SGRouteStop));
+        ok = sg_route_stop_sequence_check(ctx, vehicle_id, cand, n, &cd, &duty);
+        if (cand != stack_buf) free(cand);
+        if (!ok) {
+            if (!pen_enabled || ctx->config.hard_max_duration ||
+                !(duty > (double)vehicle->max_duration_seconds) || !isfinite(duty)) return 0;
+            ins_violations[SG_PENALTY_DURATION] += duty - (double)vehicle->max_duration_seconds;
+        }
     }
 
     score = (route_len == 0 ? vehicle->fixed_cost : 0.0) +

@@ -1266,6 +1266,52 @@ SGStatus sg_clear_zone_distance_matrix(SGContext *ctx) {
     return SG_STATUS_OK;
 }
 
+/* Flexible departure (SGDepartFlex) is exact only under the conditions below;
+   anything else is refused rather than approximated. */
+static SGStatus sg_validate_flexible_departure(SGContext *ctx) {
+    uint32_t i, v;
+    int any = 0;
+
+    for (v = 0; v < ctx->num_vehicles; v++) {
+        const SGVehicleRecord *veh = &ctx->vehicles[v];
+        if (!veh->flexible_departure) continue;
+        any = 1;
+        if (veh->open_start || veh->has_break_policy || veh->cost_per_overtime > 0.0 ||
+            veh->cost_per_waiting > 0.0) {
+            sg_set_error(ctx, "vehicle %u: flexible departure cannot be combined with open start, "
+                         "break policies, overtime or waiting costs", v);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    if (!any) {
+        return SG_STATUS_OK;
+    }
+    if (ctx->travel_callback || ctx->has_travel_time_brackets || ctx->has_travel_profiles ||
+        ctx->global_speed_profile_id > 0) {
+        sg_set_error(ctx, "flexible departure requires time-independent travel and no depot capacity");
+        return SG_STATUS_INFEASIBLE;
+    }
+    for (i = 0; i < ctx->num_depots; i++) {
+        if (ctx->depots[i].max_simultaneous > 0) {
+            sg_set_error(ctx, "flexible departure cannot be combined with depot capacity");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_requests; i++) {
+        if (ctx->requests[i].kind == SG_REQUEST_KIND_PICKUP_DELIVERY) {
+            sg_set_error(ctx, "flexible departure cannot be combined with pickup-delivery requests");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].has_soft_time_window) {
+            sg_set_error(ctx, "flexible departure cannot be combined with soft time windows");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    return SG_STATUS_OK;
+}
+
 /* Shared drops (sg_shared_drop_credit) are exact only under the conditions
    below; anything else is refused rather than approximated. */
 static SGStatus sg_validate_service_groups(SGContext *ctx) {
@@ -1611,6 +1657,9 @@ SGStatus sg_validate_model(SGContext *ctx) {
     }
 
     if (sg_validate_service_groups(ctx) != SG_STATUS_OK) {
+        return SG_STATUS_INFEASIBLE;
+    }
+    if (sg_validate_flexible_departure(ctx) != SG_STATUS_OK) {
         return SG_STATUS_INFEASIBLE;
     }
 
@@ -2548,6 +2597,14 @@ SGStatus sg_vehicle_set_trip_reload_seconds(SGContext *ctx, uint32_t vehicle_id,
     return SG_STATUS_OK;
 }
 
+SGStatus sg_vehicle_set_flexible_departure(SGContext *ctx, uint32_t vehicle_id, bool flexible) {
+    if (!ctx || vehicle_id >= ctx->num_vehicles) {
+        return SG_STATUS_INVALID_ARG;
+    }
+    ctx->vehicles[vehicle_id].flexible_departure = flexible ? 1 : 0;
+    return SG_STATUS_OK;
+}
+
 SGStatus sg_task_set_soft_time_window(SGContext *ctx, uint32_t task_id,
                                       int32_t early, int32_t late,
                                       double early_penalty, double late_penalty) {
@@ -3121,6 +3178,43 @@ SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
         }
         if (stop_index + 1U < stop_len && !stops[stop_index + 1U].trip_start) {
             stop_out->departure -= sg_shared_drop_credit(ctx, s->request_id, stops[stop_index + 1U].request_id);
+        }
+    }
+    /* Flexible departure: the route left `delay` later than its earliest
+       departure (sg_route_update_timing stores the actual departure). Each
+       event moves by max(0, delay - waiting before it); the stored stops keep
+       the earliest schedule that every evaluator works from. */
+    if (vid < ctx->num_vehicles && ctx->vehicles[vid].flexible_departure &&
+        ctx->final_solution->route_depot_depart) {
+        const SGVehicleRecord *veh = &ctx->vehicles[vid];
+        double earliest = veh->has_shift_time_window ? (double)veh->shift_early : 0.0;
+        double delay, waited = 0.0, wait_here = 0.0;
+        uint32_t j, prev_req = UINT32_MAX;
+        if (veh->has_depots && veh->start_depot_id < ctx->num_depots && !veh->open_start) {
+            const SGDepotRecord *sd = &ctx->depots[veh->start_depot_id];
+            if (sd->has_time_window && earliest < (double)sd->tw_early) earliest = (double)sd->tw_early;
+        }
+        delay = ctx->final_solution->route_depot_depart[vid] - earliest;
+        if (delay > 0.0) {
+            for (j = 0; j <= stop_index; j++) {
+                const SGRouteStop *t = &stops[j];
+                if (j > 0 && t->trip_start) {
+                    double snap = t->trip_depot_depart - (t->trip_depot_return + (double)veh->trip_reload_seconds);
+                    if (snap > 0.0) waited += snap;
+                    prev_req = UINT32_MAX;
+                }
+                wait_here = t->service_start - (t->arrival + sg_setup_time_between(ctx, prev_req, t->request_id));
+                if (wait_here < 0.0) wait_here = 0.0;
+                if (j < stop_index) waited += wait_here;
+                prev_req = t->request_id;
+            }
+            {
+                double arr_shift = delay - waited > 0.0 ? delay - waited : 0.0;
+                double start_shift = delay - waited - wait_here > 0.0 ? delay - waited - wait_here : 0.0;
+                stop_out->arrival += arr_shift;
+                stop_out->service_start += start_shift;
+                stop_out->departure += start_shift;
+            }
         }
     }
     /* Compute trip_index by counting trip_start flags up to this stop */

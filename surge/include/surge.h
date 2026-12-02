@@ -235,6 +235,9 @@ SGStatus sg_vehicle_set_max_total_work(SGContext *ctx, uint32_t vehicle_id,
 /* Multi-trip */
 SGStatus sg_vehicle_set_max_trips(SGContext *ctx, uint32_t vehicle_id, uint32_t max_trips);
 SGStatus sg_vehicle_set_trip_reload_seconds(SGContext *ctx, uint32_t vehicle_id, int32_t seconds);
+/* Flexible departure: the vehicle may leave later than its shift start when
+   that shortens its duty (max_duration counts from the actual departure). */
+SGStatus sg_vehicle_set_flexible_departure(SGContext *ctx, uint32_t vehicle_id, bool flexible);
 uint32_t sg_solution_get_route_trip_count(const SGContext *ctx, uint32_t route_index);
 
 SGStatus sg_set_unassigned_weight(SGContext *ctx, double weight);

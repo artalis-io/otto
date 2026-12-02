@@ -588,7 +588,25 @@ sg_rank_new_trip:
                      * accepted here and only rejected later -- which for
                      * max_trips 0/>=3 corrupts the solution and drops every
                      * request. Basis matches sg_route_check_feasibility. */
-                    if (time_ok && vehicle->max_duration_seconds > 0) {
+                    /* Flexible departure: duty depends on the whole route; the
+                       full sequence check decides it (one authority). */
+                    if (time_ok && vehicle->max_duration_seconds > 0 && vehicle->flexible_departure) {
+                        uint32_t slen = sol->route_stop_lengths[v];
+                        uint32_t n = slen + new_stop_count, k;
+                        SGRouteStop *cand = (SGRouteStop *)malloc((size_t)n * sizeof(SGRouteStop));
+                        double cd = 0.0;
+                        if (!cand) {
+                            time_ok = 0;
+                        } else {
+                            memcpy(cand, sg_route_vehicle_stop_ptr_const(sol, v), (size_t)slen * sizeof(SGRouteStop));
+                            for (k = 0; k < new_stop_count; k++) {
+                                cand[slen + k] = new_stops[k];
+                                cand[slen + k].trip_start = (k == 0) ? 1 : 0;
+                            }
+                            time_ok = sg_route_stop_sequence_check(ctx, v, cand, n, &cd, NULL);
+                            free(cand);
+                        }
+                    } else if (time_ok && vehicle->max_duration_seconds > 0) {
                         double depot_depart_t = vehicle->has_shift_time_window
                             ? (double)vehicle->shift_early : 0.0;
                         if (!vehicle->open_start && sd->has_time_window &&

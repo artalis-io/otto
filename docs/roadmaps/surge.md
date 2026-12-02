@@ -4608,6 +4608,46 @@ The insertion work-delta (`max_total_work`) ignores how an insertion changes
 the *setup-class* time into the next stop; that pre-existing gap is left as is
 so models without groups are unaffected.
 
+## Flexible departure (`flexible_departure`) — implemented 2026-12
+
+**Need:** Gyermelyi trucks may load from 04:00, but each truck should start
+only when needed; the duty limit (`max_duration`) counts from its own start.
+With a fixed departure every truck's day ended an hour earlier.
+
+**Insight.** Leaving later never helps a time window; it only turns waiting
+into time not yet on duty. So the earliest-departure schedule stays the basis
+of every window, reload and capacity check, and only the duty shrinks by the
+delay the route can absorb:
+
+    delay = min(total waiting, min over checkpoints of
+                (waiting up to and at the checkpoint + its slack))
+
+Checkpoints: each stop (slack to the late bound of the window it is served
+in), each depot departure and return (depot / shift late bounds). Delaying by
+`delay` moves each event by max(0, delay − waiting before it); the return time
+does not move. Formula in one place: `SGDepartFlex` (sg_internal.h).
+
+**Where duty is decided** (each calls the same accumulator or the full check):
+`sg_route_update_timing` (route duration, stored actual departure),
+`sg_route_stop_sequence_check` (the authority; `sg_route_stop_sequence_feasible`
+wraps it), cached insertion and repair's new-trip path (both call the full
+check for these vehicles), single-request time use (waiting not counted).
+The backward pass drops the fixed-start duty bound for these vehicles; concat
+pre-filters are disabled for them. Reported stop times are shifted in
+`sg_solution_get_route_stop`; waiting excludes the absorbed delay.
+
+**Refused, not approximated:** open start, break policies, overtime or waiting
+costs, non-matrix travel, depot capacity, pickup-delivery, soft windows.
+**Known limit:** a stop served in an earlier disjunct window is not moved into
+a later one (can only overstate duty).
+
+**Tests:** absorbs waiting (and the same model without the flag cannot fit),
+keeps earlier windows, disjunct windows, validation, 50 randomised multi-trip
+solves with shared drops checked against a brute-force sweep over departures.
+Mutations (no delay, no window slack, no report shift, no full check in the
+insertion) each fail a test. Without the flag the output is unchanged on ten
+real days.
+
 ## Fix: time-window-sorted construction applied flagged positions
 
 `sg_route_construct_tw_sorted` applied ranked insertion positions with
