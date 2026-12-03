@@ -179,7 +179,24 @@ int main(void) {
     view(validated);
     sg_loading_v2_report_free(report);
     sg_loading_v2_report_free(validated);
+    /* Shared drops and flexible departure have not been designed together
+       with axle loading, which schedules rounds from a fixed departure and
+       replays stop times itself: validation must refuse either combination. */
+    {
+        SGContext *c = base();
+        configure(c);
+        assert(sg_validate_model(c) == SG_STATUS_OK);
+        assert(sg_vehicle_set_flexible_departure(c, 0, 1) == SG_STATUS_OK);
+        assert(sg_validate_model(c) != SG_STATUS_OK);
+        assert(strstr(sg_get_last_error(c), "flexible departure cannot be combined with axle loading"));
+        assert(sg_vehicle_set_flexible_departure(c, 0, 0) == SG_STATUS_OK);
+        assert(sg_validate_model(c) == SG_STATUS_OK);
+        assert(sg_task_set_service_group(c, 0, 1) == SG_STATUS_OK);
+        assert(sg_validate_model(c) != SG_STATUS_OK);
+        assert(strstr(sg_get_last_error(c), "service groups cannot be combined with axle loading"));
+        sg_free(c);
+    }
     puts("loading v2 C: HGS, owned inputs/reports, exact replay, staged "
-         "rejection, scoped schedule and cancellation passed");
+         "rejection, scoped schedule, cancellation and feature exclusions passed");
     return 0;
 }

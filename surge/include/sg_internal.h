@@ -203,6 +203,9 @@ typedef struct {
     uint8_t *pickup_seen;      /* num_requests */
     /* sg_route_sequence_feasible_distance */
     SGRouteStop *feas_stops;   /* stop_cap */
+    /* Candidate route for the flexible-departure insertion check; NULL when
+       no vehicle has a flexible departure */
+    SGRouteStop *flex_stops;   /* stop_cap */
     /* Local search (2opt*, cross-exchange, or-opt) */
     uint32_t *candidate_a;     /* route_stride */
     uint32_t *candidate_b;     /* route_stride */
@@ -261,6 +264,11 @@ typedef struct {
     /* Multi-trip */
     uint32_t *route_trip_count;          /* [num_vehicles] */
     uint8_t  *route_request_trip_start;  /* [num_vehicles * route_stride] — parallels route_requests */
+    /* Reporting cache for flexible departure, built on the first
+       sg_solution_get_route_stop call: [vehicle * stop_stride + stop] = waiting
+       absorbed before that stop. Separately allocated, never copied, freed by
+       sg_route_solution_reset, so it lives exactly as long as these stops. */
+    double   *report_flex_waited;
 
     /* Infeasible-space exploration: constraint violations */
     double violations[SG_PENALTY_COUNT];            /* per-type totals across all routes */
@@ -325,6 +333,7 @@ typedef struct {
     double start_time;
     double *distance_matrix;  /* [num_locations^2] or NULL */
     double *duration_matrix;  /* [num_locations^2], required */
+    uint32_t location_count;  /* side of both matrices; must equal num_locations */
 } SGTravelTimeBracket;
 
 typedef struct {
@@ -337,6 +346,7 @@ typedef struct {
     uint8_t has_duration_matrix;
     uint8_t has_speed_profile;
     uint8_t has_time_brackets;           /* fast-path flag */
+    uint32_t matrix_location_count;      /* side of distance/duration_matrix */
 } SGTravelProfile;
 
 typedef struct {
@@ -369,6 +379,7 @@ typedef struct {
     int32_t break_duration_seconds;     /* Duration of each mandatory break. */
     int32_t max_total_work_seconds;     /* 0 = disabled. Max cumulative work (driving+service) per route. */
     uint8_t has_break_policy;           /* 1 if break cycle is active */
+    uint8_t flexible_departure;         /* 1: may leave later than shift start to shorten duty */
 
     /* Multi-trip */
     uint32_t max_trips;            /* 0 = unlimited, 1 = default (no multi-trip) */
@@ -417,6 +428,7 @@ typedef struct {
     uint8_t has_soft_time_window;
     uint8_t num_time_windows;       /* 0 = single TW via tw_early/tw_late; >=2 = disjunct */
     SGTimeWindow *time_windows;     /* NULL when num_time_windows <= 1; sorted array when >=2 */
+    uint32_t service_group;         /* 0 = none. Shared drop: see sg_shared_drop_credit() */
 } SGTaskRecord;
 
 typedef struct {
@@ -495,6 +507,7 @@ struct SGContext {
     SGTaskRecord *tasks;
     double *zone_distance_matrix;
     uint32_t num_locations;
+    uint32_t travel_matrix_locations;  /* side of travel_*_matrix; must equal num_locations */
     double *location_coords;           /* [num_locations * 2]: x,y pairs */
     double *travel_distance_matrix;    /* [num_locations * num_locations] row-major */
     double *travel_duration_matrix;    /* [num_locations * num_locations] row-major */
@@ -518,6 +531,9 @@ struct SGContext {
     /* Sequence-dependent setup times */
     uint32_t num_setup_classes;         /* 0 = disabled */
     double *setup_time_matrix;          /* [num_setup_classes * num_setup_classes], seconds */
+
+    /* Shared drops: 1 when any task has a nonzero service_group */
+    uint8_t has_service_groups;
 
     /* Per-operator telemetry (populated after solve) */
     SGOperatorStats *destroy_op_stats;
@@ -666,6 +682,7 @@ int sg_priority_policy_valid(SGPriorityRemovalPolicy policy);
 int sg_demand_sign_convention_valid(SGDemandSignConvention convention);
 void sg_zone_matrix_clear(SGContext *ctx);
 int sg_task_ready_for_model(const SGTaskRecord *task);
+int sg_travel_matrices_match(const SGContext *ctx);
 SGStatus sg_prepare_travel(SGContext *ctx);
 int sg_request_representative_location(const SGContext *ctx, uint32_t request_id,
                                         uint32_t *location_id_out);
@@ -964,6 +981,61 @@ static inline double sg_task_snap_forward(const SGTaskRecord *task, double arriv
     }
 }
 
+/* Late bound of the window a service that starts at `start` is in (the
+   overall late bound when none contains it). */
+static inline double sg_task_window_late_at(const SGTaskRecord *task, double start) {
+    uint8_t n = task->num_time_windows;
+    if (n <= 1) return (double)task->tw_late;
+    {
+        uint8_t i;
+        const SGTimeWindow *w = task->time_windows;
+        for (i = 0; i < n; i++) {
+            if (start >= (double)w[i].early - 1e-9 && start <= (double)w[i].late + 1e-9) {
+                return (double)w[i].late;
+            }
+        }
+    }
+    return (double)task->tw_late;
+}
+
+/* Flexible departure. Leaving the depot later never helps a time window; it
+   only turns waiting into time not yet on duty. So the earliest-departure
+   schedule is kept for every window, reload and capacity check, and only the
+   duty is shortened by the delay the route can absorb:
+
+       delay = min(total waiting, min over checkpoints of
+                   (waiting before and at the checkpoint + its slack))
+
+   where a checkpoint is a stop (slack to the late bound of the window it is
+   served in), a depot departure (slack to the depot's late bound) or a depot
+   return (slack to the depot's / shift's late bound). Delaying by `delay`
+   moves each event by max(0, delay - waiting before it), so no checkpoint is
+   passed and the final return does not move. Exact for plain travel-time
+   matrices; sg_validate_model refuses the combinations where it is not.
+
+   Every pass that decides duty feeds the same accumulator in schedule order:
+   sg_flex_wait() for waiting, sg_flex_bound() for a checkpoint's slack. */
+typedef struct {
+    double waited;   /* waiting so far */
+    double cap;      /* min over checkpoints of waiting-so-far + slack */
+} SGDepartFlex;
+
+static inline void sg_flex_init(SGDepartFlex *f) {
+    f->waited = 0.0;
+    f->cap = INFINITY;
+}
+static inline void sg_flex_wait(SGDepartFlex *f, double wait) {
+    if (wait > 0.0) f->waited += wait;
+}
+static inline void sg_flex_bound(SGDepartFlex *f, double slack) {
+    double c = f->waited + (slack > 0.0 ? slack : 0.0);
+    if (c < f->cap) f->cap = c;
+}
+static inline double sg_flex_delay(const SGDepartFlex *f) {
+    double d = f->waited < f->cap ? f->waited : f->cap;
+    return d > 0.0 ? d : 0.0;
+}
+
 static inline double sg_task_snap_backward(const SGTaskRecord *task, double latest) {
     uint8_t n = task->num_time_windows;
     if (n <= 1) {
@@ -994,11 +1066,11 @@ static inline uint32_t sg_frozen_designated_vehicle(const SGContext *ctx, uint32
     return ctx->frozen_vehicle_map[request_id];
 }
 
-/* Returns setup time (seconds) for transition between two consecutive stops.
+/* Setup-class time (seconds) between two consecutive stops.
    prev_request_id = UINT32_MAX means depot → no setup class → 0. */
-static inline double sg_setup_time_between(const SGContext *ctx,
-                                            uint32_t prev_request_id,
-                                            uint32_t cur_request_id) {
+static inline double sg_setup_class_time_between(const SGContext *ctx,
+                                                 uint32_t prev_request_id,
+                                                 uint32_t cur_request_id) {
     uint32_t pc, cc;
     if (ctx->num_setup_classes == 0) return 0.0;
     pc = (prev_request_id < ctx->num_requests)
@@ -1007,6 +1079,54 @@ static inline double sg_setup_time_between(const SGContext *ctx,
          ? ctx->requests[cur_request_id].setup_class_id : 0;
     if (pc == 0 || cc == 0) return 0.0;
     return ctx->setup_time_matrix[(size_t)(pc - 1) * ctx->num_setup_classes + (cc - 1)];
+}
+
+/* Shared drop. Consecutive stops of one trip whose delivery tasks carry the
+   same nonzero service_group are ONE drop: the unloading time is charged once,
+   after the last of them, and every member's service start is the drop's
+   arrival (or later if its own window opens later), checked against its own
+   window. sg_validate_model() guarantees that members share one location and
+   one service_seconds, are delivery-only, and that setup classes and break
+   policies are absent, so the previous member's service_seconds is exactly
+   what the link must give back.
+
+   Internally every stop keeps depart = service_start + service_seconds; the
+   link to a following member of the same drop carries -service_seconds. That
+   keeps every evaluator that adds "depart + travel + link" exact without
+   knowing about drops. Reported times are corrected in one place,
+   sg_solution_get_route_stop(). Trip boundaries reset the chain (callers pass
+   UINT32_MAX or skip the link), so no credit ever crosses a reload. */
+static inline double sg_shared_drop_credit(const SGContext *ctx,
+                                           uint32_t prev_request_id,
+                                           uint32_t cur_request_id) {
+    const SGRequestRecord *pr, *cr;
+    const SGTaskRecord *pt, *ct;
+    if (!ctx->has_service_groups) return 0.0;
+    if (prev_request_id >= ctx->num_requests || cur_request_id >= ctx->num_requests) return 0.0;
+    if (prev_request_id == cur_request_id) return 0.0;
+    pr = &ctx->requests[prev_request_id];
+    cr = &ctx->requests[cur_request_id];
+    if (pr->kind != SG_REQUEST_KIND_DELIVERY_ONLY || cr->kind != SG_REQUEST_KIND_DELIVERY_ONLY) return 0.0;
+    if (!pr->has_delivery_task || !cr->has_delivery_task) return 0.0;
+    pt = &ctx->tasks[pr->delivery_task_id];
+    ct = &ctx->tasks[cr->delivery_task_id];
+    if (pt->service_group == 0 || pt->service_group != ct->service_group) return 0.0;
+    /* Defence in depth for paths that skip sg_validate_model (sg_validate_plan):
+       a malformed group earns no credit, which can only overstate time. */
+    if (pt->location_id != ct->location_id || pt->service_seconds != ct->service_seconds) return 0.0;
+    return (double)pt->service_seconds;
+}
+
+/* Time added on the link between two consecutive stops of one trip, on top of
+   travel: setup-class time minus the shared-drop credit. Every timing path
+   calls this, so the shared-drop rule lives here only. Negative only for a
+   shared drop, where the previous stop's depart already includes the same
+   service_seconds, so depart + link never moves before that stop's start. */
+static inline double sg_setup_time_between(const SGContext *ctx,
+                                            uint32_t prev_request_id,
+                                            uint32_t cur_request_id) {
+    return sg_setup_class_time_between(ctx, prev_request_id, cur_request_id)
+         - sg_shared_drop_credit(ctx, prev_request_id, cur_request_id);
 }
 
 /* Tune parameter accessors: return tuned value if set, else default */
@@ -1161,6 +1281,10 @@ static inline double sg_cap_dim_excess(double pmin, double pmax, double cap,
 double sg_cap_trip_excess(const SGContext *ctx, uint32_t vehicle_id,
                           const double *load_profile,
                           uint32_t lo, uint32_t hi, int is_first_trip);
+ARStatus sg_route_apply_ranked_insertion(SGContext *ctx, SGRouteSolution *sol,
+                                         uint32_t req, uint32_t vehicle_id,
+                                         uint32_t pos, uint32_t pickup_pos,
+                                         uint32_t delivery_pos, double route_distance);
 int sg_route_eval_insertion_cached(const SGContext *ctx, const SGRouteSolution *sol,
                                    uint32_t request_id, uint32_t vehicle_id,
                                    uint32_t pos, double *score_out,
@@ -1173,6 +1297,13 @@ int sg_route_eval_pd_best_insertion_cached(
 int sg_route_stop_sequence_feasible(const SGContext *ctx, uint32_t vehicle_id,
                                     const SGRouteStop *stops, uint32_t stop_count,
                                     double *distance_out);
+/* As sg_route_stop_sequence_feasible, also reporting the shortest achievable
+   duty (route duration with the best departure for a flexible-departure
+   vehicle, the fixed-start duration otherwise) and whether only the
+   max-duration limit was exceeded. min_duty_out may be NULL. */
+int sg_route_stop_sequence_check(const SGContext *ctx, uint32_t vehicle_id,
+                                 const SGRouteStop *stops, uint32_t stop_count,
+                                 double *distance_out, double *min_duty_out);
 int sg_route_sequence_feasible_distance(const SGContext *ctx, uint32_t vehicle_id,
                                         const uint32_t *request_ids, uint32_t request_count,
                                         double *distance_out, double *capacity_scratch);

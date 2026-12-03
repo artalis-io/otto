@@ -914,7 +914,8 @@ int sg_request_time_use_for_vehicle(const SGContext *ctx, uint32_t vehicle_id,
             return 0;
         }
 
-        consumed = dur1 + wait + (double)delivery->service_seconds + dur2;
+        /* A flexible departure leaves later instead of waiting at the stop. */
+        consumed = dur1 + (vehicle->flexible_departure ? 0.0 : wait) + (double)delivery->service_seconds + dur2;
         if (vehicle->max_duration_seconds > 0 && consumed > (double)vehicle->max_duration_seconds + 1e-9) {
             return 0;
         }

@@ -320,6 +320,7 @@ void sg_free(SGContext *ctx) {
     sg_task_records_free(ctx->tasks, ctx->num_tasks);
     ctx->tasks = NULL;
     ctx->num_tasks = 0;
+    ctx->has_service_groups = 0;
 
     sg_zone_matrix_clear(ctx);
 
@@ -346,6 +347,7 @@ void sg_free(SGContext *ctx) {
     free(ctx->travel_duration_matrix);
     ctx->travel_duration_matrix = NULL;
     ctx->num_locations = 0;
+    ctx->travel_matrix_locations = 0;
     ctx->travel_callback = NULL;
     ctx->travel_callback_data = NULL;
     atomic_store(&ctx->travel_prepared, 0);
@@ -1066,6 +1068,30 @@ SGStatus sg_task_set_service_seconds(SGContext *ctx, uint32_t task_id, int32_t s
     return SG_STATUS_OK;
 }
 
+SGStatus sg_task_set_service_group(SGContext *ctx, uint32_t task_id, uint32_t service_group) {
+    uint32_t i;
+
+    if (!ctx || task_id >= ctx->num_tasks) {
+        return SG_STATUS_INVALID_ARG;
+    }
+    ctx->tasks[task_id].service_group = service_group;
+    if (service_group != 0) {
+        ctx->has_service_groups = 1;   /* O(1) on the common (setting) path */
+        return SG_STATUS_OK;
+    }
+    if (!ctx->has_service_groups) {
+        return SG_STATUS_OK;
+    }
+    ctx->has_service_groups = 0;       /* cleared one: rescan the rest */
+    for (i = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].service_group != 0) {
+            ctx->has_service_groups = 1;
+            break;
+        }
+    }
+    return SG_STATUS_OK;
+}
+
 SGStatus sg_task_set_demand(SGContext *ctx, uint32_t task_id, const double *demand,
                             uint32_t demand_count) {
     SGTaskRecord *task;
@@ -1252,6 +1278,161 @@ SGStatus sg_clear_zone_distance_matrix(SGContext *ctx) {
     }
 
     sg_zone_matrix_clear(ctx);
+    return SG_STATUS_OK;
+}
+
+/* Flexible departure (SGDepartFlex) is exact only under the conditions below;
+   anything else is refused rather than approximated. */
+static SGStatus sg_validate_flexible_departure(SGContext *ctx) {
+    uint32_t i, v;
+    int any = 0;
+
+    for (v = 0; v < ctx->num_vehicles; v++) {
+        const SGVehicleRecord *veh = &ctx->vehicles[v];
+        if (!veh->flexible_departure) continue;
+        any = 1;
+        if (veh->open_start || veh->has_break_policy || veh->cost_per_overtime > 0.0 ||
+            veh->cost_per_waiting > 0.0) {
+            sg_set_error(ctx, "vehicle %u: flexible departure cannot be combined with open start, "
+                         "break policies, overtime or waiting costs", v);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    if (!any) {
+        return SG_STATUS_OK;
+    }
+    /* Axle loading (V2) schedules its rounds from a fixed departure and
+       replays stop times itself; the two have not been designed together. */
+    if (ctx->loading_v2.schema_version == 2) {
+        sg_set_error(ctx, "flexible departure cannot be combined with axle loading (loading schema 2)");
+        return SG_STATUS_INFEASIBLE;
+    }
+    if (ctx->travel_callback || ctx->has_travel_time_brackets || ctx->has_travel_profiles ||
+        ctx->global_speed_profile_id > 0) {
+        sg_set_error(ctx, "flexible departure requires time-independent travel and no depot capacity");
+        return SG_STATUS_INFEASIBLE;
+    }
+    for (i = 0; i < ctx->num_depots; i++) {
+        if (ctx->depots[i].max_simultaneous > 0) {
+            sg_set_error(ctx, "flexible departure cannot be combined with depot capacity");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_requests; i++) {
+        if (ctx->requests[i].kind == SG_REQUEST_KIND_PICKUP_DELIVERY) {
+            sg_set_error(ctx, "flexible departure cannot be combined with pickup-delivery requests");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].has_soft_time_window) {
+            sg_set_error(ctx, "flexible departure cannot be combined with soft time windows");
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    return SG_STATUS_OK;
+}
+
+/* Shared drops (sg_shared_drop_credit) are exact only under the conditions
+   below; anything else is refused rather than approximated. */
+typedef struct {
+    uint32_t group;
+    uint32_t task;
+} SGGroupMember;
+
+static int sg_group_member_cmp(const void *a, const void *b) {
+    const SGGroupMember *x = (const SGGroupMember *)a;
+    const SGGroupMember *y = (const SGGroupMember *)b;
+    if (x->group != y->group) return x->group < y->group ? -1 : 1;
+    return x->task < y->task ? -1 : (x->task > y->task ? 1 : 0);
+}
+
+static SGStatus sg_validate_service_groups(SGContext *ctx) {
+    uint32_t i, j, v, n = 0;
+    SGGroupMember *members;
+
+    if (!ctx->has_service_groups) {
+        return SG_STATUS_OK;
+    }
+    if (ctx->num_setup_classes > 0) {
+        sg_set_error(ctx, "service groups cannot be combined with setup classes");
+        return SG_STATUS_INFEASIBLE;
+    }
+    /* Axle loading (V2) replays stop times against each task's own service
+       time; one unloading per drop has not been designed into it. */
+    if (ctx->loading_v2.schema_version == 2) {
+        sg_set_error(ctx, "service groups cannot be combined with axle loading (loading schema 2)");
+        return SG_STATUS_INFEASIBLE;
+    }
+    if (ctx->travel_callback || ctx->has_travel_time_brackets || ctx->has_travel_profiles ||
+        ctx->global_speed_profile_id > 0 || !ctx->travel_duration_matrix ||
+        ctx->travel_matrix_locations != ctx->num_locations) {
+        sg_set_error(ctx, "service groups require a plain travel duration matrix over all locations");
+        return SG_STATUS_INFEASIBLE;
+    }
+    for (v = 0; v < ctx->num_vehicles; v++) {
+        if (ctx->vehicles[v].has_break_policy) {
+            sg_set_error(ctx, "service groups cannot be combined with break policies (vehicle %u)", v);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_requests; i++) {
+        const SGRequestRecord *r = &ctx->requests[i];
+        if (r->kind == SG_REQUEST_KIND_PICKUP_DELIVERY &&
+            ((r->has_pickup_task && ctx->tasks[r->pickup_task_id].service_group != 0) ||
+             (r->has_delivery_task && ctx->tasks[r->delivery_task_id].service_group != 0))) {
+            sg_set_error(ctx, "request %u: service groups apply to delivery-only requests", i);
+            return SG_STATUS_INFEASIBLE;
+        }
+    }
+    for (i = 0; i < ctx->num_tasks; i++) {
+        const SGTaskRecord *a = &ctx->tasks[i];
+        if (a->service_group == 0) continue;
+        if (a->location_id >= ctx->num_locations ||
+            ctx->travel_duration_matrix[(size_t)a->location_id * ctx->num_locations + a->location_id] != 0.0) {
+            sg_set_error(ctx, "task %u: service group location needs zero self travel", i);
+            return SG_STATUS_INFEASIBLE;
+        }
+        n++;
+    }
+    /* Members of one group must share location and service_seconds. Sorting
+       by (group, task) puts each group in a run, checked against its first
+       (lowest-numbered) member: O(T log T) instead of all pairs. */
+    if (n < 2) {
+        return SG_STATUS_OK;
+    }
+    members = (SGGroupMember *)malloc((size_t)n * sizeof(SGGroupMember));
+    if (!members) {
+        sg_set_error(ctx, "out of memory validating service groups");
+        return SG_STATUS_OUT_OF_MEMORY;
+    }
+    for (i = 0, j = 0; i < ctx->num_tasks; i++) {
+        if (ctx->tasks[i].service_group != 0) {
+            members[j].group = ctx->tasks[i].service_group;
+            members[j].task = i;
+            j++;
+        }
+    }
+    qsort(members, n, sizeof(SGGroupMember), sg_group_member_cmp);
+    for (i = 0; i < n; i = j) {
+        const SGTaskRecord *a = &ctx->tasks[members[i].task];
+        for (j = i + 1; j < n && members[j].group == members[i].group; j++) {
+            const SGTaskRecord *b = &ctx->tasks[members[j].task];
+            const char *what = NULL;
+            if (b->location_id != a->location_id) {
+                what = "spans locations";
+            } else if (b->service_seconds != a->service_seconds) {
+                what = "has differing service_seconds";
+            }
+            if (what) {
+                sg_set_error(ctx, "tasks %u and %u: service group %u %s",
+                             members[i].task, members[j].task, members[i].group, what);
+                free(members);
+                return SG_STATUS_INFEASIBLE;
+            }
+        }
+    }
+    free(members);
     return SG_STATUS_OK;
 }
 
@@ -1546,6 +1727,13 @@ SGStatus sg_validate_model(SGContext *ctx) {
         }
     }
 
+    if (sg_validate_service_groups(ctx) != SG_STATUS_OK) {
+        return SG_STATUS_INFEASIBLE;
+    }
+    if (sg_validate_flexible_departure(ctx) != SG_STATUS_OK) {
+        return SG_STATUS_INFEASIBLE;
+    }
+
     return SG_STATUS_OK;
 }
 
@@ -1570,6 +1758,7 @@ uint32_t sg_add_location(SGContext *ctx) {
     }
 
     ctx->location_coords = new_coords;
+    atomic_store(&ctx->travel_prepared, 0);   /* matrices must be re-checked against the new count */
     ctx->location_coords[id * 2] = 0.0;
     ctx->location_coords[id * 2 + 1] = 0.0;
     ctx->num_locations++;
@@ -1660,6 +1849,8 @@ SGStatus sg_set_travel_matrix(SGContext *ctx, uint32_t location_count,
     free(ctx->travel_duration_matrix);
     ctx->travel_distance_matrix = dist_copy;
     ctx->travel_duration_matrix = dur_copy;
+    ctx->travel_matrix_locations = location_count;
+    atomic_store(&ctx->travel_prepared, 0);   /* re-check sizes (sg_travel_matrices_match) */
     return SG_STATUS_OK;
 }
 
@@ -1808,6 +1999,8 @@ SGStatus sg_travel_profile_set_matrices(SGContext *ctx, uint32_t profile_id,
         tp->has_duration_matrix = 1;
     }
 
+    tp->matrix_location_count = location_count;
+    atomic_store(&ctx->travel_prepared, 0);
     return SG_STATUS_OK;
 }
 
@@ -1914,8 +2107,10 @@ SGStatus sg_set_travel_time_bracket(SGContext *ctx, double start_time,
     ctx->travel_time_brackets[insert_pos].start_time = start_time;
     ctx->travel_time_brackets[insert_pos].distance_matrix = dist_copy;
     ctx->travel_time_brackets[insert_pos].duration_matrix = dur_copy;
+    ctx->travel_time_brackets[insert_pos].location_count = location_count;
     ctx->num_travel_time_brackets++;
     ctx->has_travel_time_brackets = 1;
+    atomic_store(&ctx->travel_prepared, 0);
 
     return SG_STATUS_OK;
 }
@@ -2002,8 +2197,10 @@ SGStatus sg_travel_profile_add_time_bracket(SGContext *ctx, uint32_t profile_id,
     tp->time_brackets[insert_pos].start_time = start_time;
     tp->time_brackets[insert_pos].distance_matrix = dist_copy;
     tp->time_brackets[insert_pos].duration_matrix = dur_copy;
+    tp->time_brackets[insert_pos].location_count = location_count;
     tp->num_time_brackets++;
     tp->has_time_brackets = 1;
+    atomic_store(&ctx->travel_prepared, 0);
 
     return SG_STATUS_OK;
 }
@@ -2480,6 +2677,14 @@ SGStatus sg_vehicle_set_trip_reload_seconds(SGContext *ctx, uint32_t vehicle_id,
     return SG_STATUS_OK;
 }
 
+SGStatus sg_vehicle_set_flexible_departure(SGContext *ctx, uint32_t vehicle_id, bool flexible) {
+    if (!ctx || vehicle_id >= ctx->num_vehicles) {
+        return SG_STATUS_INVALID_ARG;
+    }
+    ctx->vehicles[vehicle_id].flexible_departure = flexible ? 1 : 0;
+    return SG_STATUS_OK;
+}
+
 SGStatus sg_task_set_soft_time_window(SGContext *ctx, uint32_t task_id,
                                       int32_t early, int32_t late,
                                       double early_penalty, double late_penalty) {
@@ -2701,6 +2906,31 @@ static uint32_t sg_find_or_create_location(SGContext *ctx, double x, double y) {
     return loc;
 }
 
+/* Every travel lookup indexes a matrix as [from * num_locations + to], so each
+   matrix must have exactly num_locations rows and columns: a smaller one
+   would be read out of bounds, a larger one with the wrong stride. */
+int sg_travel_matrices_match(const SGContext *ctx) {
+    uint32_t i, b;
+    if ((ctx->travel_distance_matrix || ctx->travel_duration_matrix) &&
+        ctx->travel_matrix_locations != ctx->num_locations) {
+        return 0;
+    }
+    for (b = 0; b < ctx->num_travel_time_brackets; b++) {
+        if (ctx->travel_time_brackets[b].location_count != ctx->num_locations) return 0;
+    }
+    for (i = 0; i < ctx->num_travel_profiles; i++) {
+        const SGTravelProfile *tp = &ctx->travel_profiles[i];
+        if ((tp->has_distance_matrix || tp->has_duration_matrix) &&
+            tp->matrix_location_count != ctx->num_locations) {
+            return 0;
+        }
+        for (b = 0; b < tp->num_time_brackets; b++) {
+            if (tp->time_brackets[b].location_count != ctx->num_locations) return 0;
+        }
+    }
+    return 1;
+}
+
 SGStatus sg_prepare_travel(SGContext *ctx) {
     uint32_t i;
 
@@ -2775,10 +3005,15 @@ SGStatus sg_prepare_travel(SGContext *ctx) {
                     ctx->travel_duration_matrix[idx] = dist;
                 }
             }
+            ctx->travel_matrix_locations = n;
         }
     }
 
     /* Step 4: Validate */
+    if (!sg_travel_matrices_match(ctx)) {
+        sg_set_error(ctx, "travel matrix size does not match the %u locations", ctx->num_locations);
+        return SG_STATUS_INFEASIBLE;
+    }
     for (i = 0; i < ctx->num_depots; i++) {
         if (ctx->depots[i].has_location && ctx->depots[i].location_id >= ctx->num_locations) {
             return SG_STATUS_INFEASIBLE;
@@ -3025,6 +3260,56 @@ uint32_t sg_solution_get_route_stop_count(const SGContext *ctx, uint32_t route_i
     return ctx->final_solution->route_stop_lengths[vid];
 }
 
+/* Flexible-departure reporting. A route that left `delay` after its earliest
+   departure moves each event by max(0, delay - waiting absorbed before it).
+   sg_report_stop_wait is the waiting at one stop; sg_report_flex_prefix walks
+   stops 0..upto and returns the waiting absorbed before `upto` (including a
+   reload gap at its own trip start), writing every prefix into out[] when
+   given. sg_report_flex_cache keeps those prefixes on the final solution so
+   reading a whole route is linear instead of quadratic. */
+static double sg_report_stop_wait(const SGContext *ctx, const SGRouteStop *stops, uint32_t j) {
+    const SGRouteStop *t = &stops[j];
+    uint32_t prev_req = (j > 0 && !t->trip_start) ? stops[j - 1U].request_id : UINT32_MAX;
+    double w = t->service_start - (t->arrival + sg_setup_time_between(ctx, prev_req, t->request_id));
+    return w > 0.0 ? w : 0.0;
+}
+
+static double sg_report_flex_prefix(const SGContext *ctx, const SGVehicleRecord *veh,
+                                    const SGRouteStop *stops, uint32_t upto, double *out) {
+    double waited = 0.0;
+    uint32_t j;
+    for (j = 0; j <= upto; j++) {
+        const SGRouteStop *t = &stops[j];
+        if (j > 0 && t->trip_start) {
+            double snap = t->trip_depot_depart - (t->trip_depot_return + (double)veh->trip_reload_seconds);
+            if (snap > 0.0) waited += snap;
+        }
+        if (out) out[j] = waited;
+        if (j < upto) waited += sg_report_stop_wait(ctx, stops, j);
+    }
+    return waited;
+}
+
+static const double *sg_report_flex_cache(const SGContext *ctx) {
+    /* The cache belongs to the solution, which ctx points to but does not
+       own as const: building it changes no observable state. */
+    SGRouteSolution *sol = ctx->final_solution;
+    uint32_t v;
+    if (sol->report_flex_waited) return sol->report_flex_waited;
+    if (sol->stop_stride == 0 || (size_t)sol->num_vehicles > SIZE_MAX / sizeof(double) / sol->stop_stride) {
+        return NULL;
+    }
+    sol->report_flex_waited = (double *)malloc((size_t)sol->num_vehicles * sol->stop_stride * sizeof(double));
+    if (!sol->report_flex_waited) return NULL;
+    for (v = 0; v < sol->num_vehicles && v < ctx->num_vehicles; v++) {
+        uint32_t len = sol->route_stop_lengths[v];
+        if (len == 0 || !ctx->vehicles[v].flexible_departure) continue;
+        sg_report_flex_prefix(ctx, &ctx->vehicles[v], sg_route_vehicle_stop_ptr_const(sol, v), len - 1U,
+                              sol->report_flex_waited + (size_t)v * sol->stop_stride);
+    }
+    return sol->report_flex_waited;
+}
+
 SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
                                      uint32_t stop_index, SGSolutionStop *stop_out) {
     uint32_t vid;
@@ -3053,6 +3338,53 @@ SGStatus sg_solution_get_route_stop(const SGContext *ctx, uint32_t route_index,
     stop_out->arrival = s->arrival;
     stop_out->service_start = s->service_start;
     stop_out->departure = s->depart;
+    /* Shared drop: internally every member departs after its own unloading and
+       the link to the next member gives it back (sg_shared_drop_credit). Report
+       the physical schedule instead: a member followed by another member of the
+       same drop leaves when its unloading starts (the drop is unloaded once,
+       after the last member), and that next member is reached at the same
+       moment. Trip starts break the chain, as in every timing pass. */
+    if (ctx->has_service_groups) {
+        uint32_t stop_len = ctx->final_solution->route_stop_lengths[vid];
+        if (stop_index > 0 && !s->trip_start) {
+            stop_out->arrival -= sg_shared_drop_credit(ctx, stops[stop_index - 1U].request_id, s->request_id);
+        }
+        if (stop_index + 1U < stop_len && !stops[stop_index + 1U].trip_start) {
+            stop_out->departure -= sg_shared_drop_credit(ctx, s->request_id, stops[stop_index + 1U].request_id);
+        }
+    }
+    /* Flexible departure: the route left `delay` later than its earliest
+       departure (sg_route_update_timing stores the actual departure). Each
+       event moves by max(0, delay - waiting before it); the stored stops keep
+       the earliest schedule that every evaluator works from. */
+    if (vid < ctx->num_vehicles && ctx->vehicles[vid].flexible_departure &&
+        ctx->final_solution->route_depot_depart) {
+        const SGVehicleRecord *veh = &ctx->vehicles[vid];
+        double earliest = veh->has_shift_time_window ? (double)veh->shift_early : 0.0;
+        double delay, waited, wait_here;
+        if (veh->has_depots && veh->start_depot_id < ctx->num_depots && !veh->open_start) {
+            const SGDepotRecord *sd = &ctx->depots[veh->start_depot_id];
+            if (sd->has_time_window && earliest < (double)sd->tw_early) earliest = (double)sd->tw_early;
+        }
+        delay = ctx->final_solution->route_depot_depart[vid] - earliest;
+        if (delay > 0.0) {
+            const double *cache = sg_report_flex_cache(ctx);
+            wait_here = sg_report_stop_wait(ctx, stops, stop_index);
+            if (cache) {
+                waited = cache[(size_t)vid * ctx->final_solution->stop_stride + stop_index];
+            } else {
+                /* No memory for the cache: the same prefix, walked for this stop. */
+                waited = sg_report_flex_prefix(ctx, veh, stops, stop_index, NULL);
+            }
+            {
+                double arr_shift = delay - waited > 0.0 ? delay - waited : 0.0;
+                double start_shift = delay - waited - wait_here > 0.0 ? delay - waited - wait_here : 0.0;
+                stop_out->arrival += arr_shift;
+                stop_out->service_start += start_shift;
+                stop_out->departure += start_shift;
+            }
+        }
+    }
     /* Compute trip_index by counting trip_start flags up to this stop */
     {
         uint32_t trip_idx = 0;

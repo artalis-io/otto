@@ -99,6 +99,10 @@ SGStatus sg_vehicle_set_initial_load(SGContext *ctx, uint32_t vehicle_id,
 SGStatus sg_task_set_location(SGContext *ctx, uint32_t task_id, double x, double y);
 SGStatus sg_task_set_time_window(SGContext *ctx, uint32_t task_id, int32_t early, int32_t late);
 SGStatus sg_task_set_service_seconds(SGContext *ctx, uint32_t task_id, int32_t service_seconds);
+/* Shared drop: consecutive stops of one trip with the same nonzero group are
+   charged service_seconds once (after the last of them). 0 clears. Members must
+   share location and service_seconds and be delivery-only (sg_validate_model). */
+SGStatus sg_task_set_service_group(SGContext *ctx, uint32_t task_id, uint32_t service_group);
 SGStatus sg_task_set_demand(SGContext *ctx, uint32_t task_id, const double *demand,
                             uint32_t demand_count);
 
@@ -248,6 +252,9 @@ SGStatus sg_vehicle_set_max_total_work(SGContext *ctx, uint32_t vehicle_id,
 /* Multi-trip */
 SGStatus sg_vehicle_set_max_trips(SGContext *ctx, uint32_t vehicle_id, uint32_t max_trips);
 SGStatus sg_vehicle_set_trip_reload_seconds(SGContext *ctx, uint32_t vehicle_id, int32_t seconds);
+/* Flexible departure: the vehicle may leave later than its shift start when
+   that shortens its duty (max_duration counts from the actual departure). */
+SGStatus sg_vehicle_set_flexible_departure(SGContext *ctx, uint32_t vehicle_id, bool flexible);
 uint32_t sg_solution_get_route_trip_count(const SGContext *ctx, uint32_t route_index);
 
 SGStatus sg_set_unassigned_weight(SGContext *ctx, double weight);

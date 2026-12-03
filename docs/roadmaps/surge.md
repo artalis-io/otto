@@ -4579,3 +4579,105 @@ Nothing in the 3.0.1 / 3.1.0 / 3.1.1 changelogs names
 [keel#262](https://github.com/artalis-io/keel/issues/262), so the fix was
 incidental rather than announced -- most likely the PAL socket-runtime seam
 added in 3.1.0. Worth knowing if the symptom ever returns.
+
+## Shared drops (`service_group`) — implemented 2026-12
+
+**Need:** a customer (Gyermelyi, decision D08) unloads several order rows
+delivered together at one address *once*: the service time is per drop, not
+per row. Charging per row overstated a ten-day plan by ~73 hours.
+
+**Rule.** Tasks carry an optional `service_group` (0 = none). Consecutive stops
+of one trip whose delivery tasks share a nonzero group form one drop: the next
+member is reached when the previous one starts unloading, and the drop's
+`service_seconds` is paid once, after its last member. Every member keeps its
+own window, checked at its own service start. A reload (trip start) ends a
+drop; a stop of another group in between ends it too. Splitting a group over
+vehicles or trips pays each visit in full.
+
+**Mechanism.** One function, `sg_shared_drop_credit()` (sg_internal.h), folded
+into `sg_setup_time_between()`, which every timing path already calls for the
+link between consecutive stops of a trip. Internally each stop keeps
+`depart = service_start + service_seconds`; the link to a following member
+carries `-service_seconds`, so every evaluator that computes
+`depart + travel + link` (forward passes, backward latest-start pass, cached
+insertion, concat segments) stays exact without knowing about drops. Reported
+times are corrected in one place, `sg_solution_get_route_stop()`: a member
+followed by another leaves when it starts unloading, and the next is reached at
+that moment. Waiting excludes the credit. The insertion work-delta now also
+accounts for a drop credit gained or lost on the link into the next stop
+(drop credit only; setup-class behaviour is unchanged, see Known limits).
+
+**Refused, not approximated** (`sg_validate_model`): members on different
+locations or with different `service_seconds`; groups on pickup-delivery
+requests; groups together with setup classes, break policies, travel
+callbacks, time brackets, travel or speed profiles; nonzero self-travel at a
+group location. JSON rejects negative or fractional ids. The credit function
+also re-checks location and service equality, so a path that skips model
+validation (`sg_validate_plan`) can only overstate time.
+
+**Tests** (`test_surge.c`, `test_shared_drop_*`): charged once (and the same
+model without the group cannot fit the shift); member windows; reload breaks
+the chain; validation; groups of 0 are identity; cached vs full insertion
+agreement at every position over 40 instances; 60 randomised solves replayed
+by an independent reference. Mutations (no credit, no report correction,
+credit across a reload in the report or in the timing pass) each fail a test.
+Real data: ten Gyermelyi days give byte-identical routes with the old and new
+binary when no groups are set.
+
+**Known limits:** construction (`sg_construct_cfrs.c`) and single-request cost
+estimates (`sg_cost.c`) still sum per-row service; they only seed or rank, and
+can only overstate time.
+The insertion work-delta (`max_total_work`) ignores how an insertion changes
+the *setup-class* time into the next stop; that pre-existing gap is left as is
+so models without groups are unaffected.
+
+## Flexible departure (`flexible_departure`) — implemented 2026-12
+
+**Need:** Gyermelyi trucks may load from 04:00, but each truck should start
+only when needed; the duty limit (`max_duration`) counts from its own start.
+With a fixed departure every truck's day ended an hour earlier.
+
+**Insight.** Leaving later never helps a time window; it only turns waiting
+into time not yet on duty. So the earliest-departure schedule stays the basis
+of every window, reload and capacity check, and only the duty shrinks by the
+delay the route can absorb:
+
+    delay = min(total waiting, min over checkpoints of
+                (waiting up to and at the checkpoint + its slack))
+
+Checkpoints: each stop (slack to the late bound of the window it is served
+in), each depot departure and return (depot / shift late bounds). Delaying by
+`delay` moves each event by max(0, delay − waiting before it); the return time
+does not move. Formula in one place: `SGDepartFlex` (sg_internal.h).
+
+**Where duty is decided** (each calls the same accumulator or the full check):
+`sg_route_update_timing` (route duration, stored actual departure),
+`sg_route_stop_sequence_check` (the authority; `sg_route_stop_sequence_feasible`
+wraps it), cached insertion and repair's new-trip path (both call the full
+check for these vehicles), single-request time use (waiting not counted).
+The backward pass drops the fixed-start duty bound for these vehicles; concat
+pre-filters are disabled for them. Reported stop times are shifted in
+`sg_solution_get_route_stop`; waiting excludes the absorbed delay.
+
+**Refused, not approximated:** open start, break policies, overtime or waiting
+costs, non-matrix travel, depot capacity, pickup-delivery, soft windows.
+**Known limit:** a stop served in an earlier disjunct window is not moved into
+a later one (can only overstate duty).
+
+**Tests:** absorbs waiting (and the same model without the flag cannot fit),
+keeps earlier windows, disjunct windows, validation, 50 randomised multi-trip
+solves with shared drops checked against a brute-force sweep over departures.
+Mutations (no delay, no window slack, no report shift, no full check in the
+insertion) each fail a test. Without the flag the output is unchanged on ten
+real days.
+
+## Fix: time-window-sorted construction applied flagged positions
+
+`sg_route_construct_tw_sorted` applied ranked insertion positions with
+`SG_NEW_TRIP_BIT` still set, an out-of-range index, so the method failed on
+multi-trip instances. As a later construction method the failure was silently
+discarded; as the first it made `sg_solve` return SG_STATUS_ERROR. All ranked
+positions are now applied through `sg_route_apply_ranked_insertion()`.
+Regression test `test_tw_sorted_construction_new_trip`. This changes results
+on multi-trip instances (the method now competes); on ten real Gyermelyi days
+at a fixed iteration budget unserved orders went 36 → 30 and distance −0.8 %.
