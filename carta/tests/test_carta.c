@@ -553,14 +553,18 @@ TEST(simd_alpha_blend)
     CTTilePoint blue_rect[] = {{20, 20}, {60, 20}, {60, 60}, {20, 60}};
     ct_render_polygon(ctx, blue_rect, 4, blue_trans);
 
-    /* Check pixels in overlapping region - should be blended purple */
+    /* Check pixels in overlapping region - should be blended purple with full alpha */
     CTColor pixel = ct_render_get_pixel(ctx, 30, 30);
     ASSERT(CT_COLOR_R(pixel) > 0);  /* Some red from background */
     ASSERT(CT_COLOR_B(pixel) > 0);  /* Some blue from overlay */
+    ASSERT_EQ(CT_COLOR_A(pixel), 255);
 
-    /* Check blue-only region (no red underneath) */
+    /* Check blue-only region (no red underneath): SIMD lane vs scalar tail (x=60) */
     CTColor blue_pixel = ct_render_get_pixel(ctx, 55, 55);
+    CTColor tail_pixel = ct_render_get_pixel(ctx, 60, 55);
     ASSERT(CT_COLOR_B(blue_pixel) > 0);
+    ASSERT_EQ(CT_COLOR_A(blue_pixel), 255);
+    ASSERT_EQ(blue_pixel, tail_pixel);
 
     ct_render_free(ctx);
     return 1;
@@ -594,13 +598,22 @@ TEST(simd_alpha_blend_long_span)
         ASSERT(CT_COLOR_G(pixel) > 100);
         /* Blue should be minimal (no blue in either source) */
         ASSERT(CT_COLOR_B(pixel) < 50);
+        /* Opaque background + 50% overlay must keep alpha = 255 */
+        ASSERT_EQ(CT_COLOR_A(pixel), 255);
     }
 
-    /* Verify the blend is consistent across the span (SIMD vs scalar consistency) */
+    /* Verify the blend is consistent across the span (including alpha) */
     CTColor first = ct_render_get_pixel(ctx, 10, 32);
     CTColor last = ct_render_get_pixel(ctx, 250, 32);
-    ASSERT_EQ(CT_COLOR_R(first), CT_COLOR_R(last));
-    ASSERT_EQ(CT_COLOR_G(first), CT_COLOR_G(last));
+    ASSERT_EQ(first, last);
+
+    /* Non-vector-aligned span (x=0..252 -> 253 pixels = 63*4 SIMD + 1 tail) */
+    CTTilePoint odd_rect[] = {{0, 48}, {252, 48}, {252, 60}, {0, 60}};
+    ct_render_polygon(ctx, odd_rect, 4, red_trans);
+    CTColor simd_px = ct_render_get_pixel(ctx, 0, 54);
+    CTColor tail_px = ct_render_get_pixel(ctx, 252, 54);
+    ASSERT_EQ(CT_COLOR_A(simd_px), 255);
+    ASSERT_EQ(simd_px, tail_px);
 
     ct_render_free(ctx);
     return 1;

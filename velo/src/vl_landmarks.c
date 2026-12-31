@@ -36,6 +36,21 @@
 #include <omp.h>
 #endif
 
+/* SIMD support detection */
+#ifndef VL_LANDMARKS_FORCE_SCALAR
+    #if defined(__AVX__)
+        #if defined(__has_include)
+            #if __has_include(<immintrin.h>)
+                #include <immintrin.h>
+                #define VL_HAVE_AVX 1
+            #endif
+        #else
+            #include <immintrin.h>
+            #define VL_HAVE_AVX 1
+        #endif
+    #endif
+#endif
+
 /* ============================================================================
  * Forward Declarations
  * ============================================================================ */
@@ -406,8 +421,7 @@ void vl_landmarks_free(VLLandmarks *lm)
  * Do NOT take absolute value - that would make the heuristic inadmissible.
  */
 /* SIMD version for transposed layout */
-#if defined(__AVX__)
-#include <immintrin.h>
+#if defined(VL_HAVE_AVX)
 
 static inline double vl_landmarks_heuristic_simd(const VLLandmarks *lm,
                                                   uint32_t from, uint32_t to)
@@ -461,7 +475,7 @@ double vl_landmarks_heuristic(const VLLandmarks *lm, uint32_t from, uint32_t to)
     const int n = lm->num_landmarks;
 
     /* Use SIMD with transposed layout if available */
-#if defined(__AVX__)
+#if defined(VL_HAVE_AVX)
     if (lm->dist_to_t) {
         return vl_landmarks_heuristic_simd(lm, from, to);
     }
@@ -512,7 +526,7 @@ double vl_landmarks_heuristic(const VLLandmarks *lm, uint32_t from, uint32_t to)
  * Uses triangle inequality with time-based landmark distances.
  */
 /* SIMD version for transposed layout */
-#if defined(__AVX__)
+#if defined(VL_HAVE_AVX)
 static inline double vl_landmarks_heuristic_time_simd(const VLLandmarks *lm,
                                                        uint32_t from, uint32_t to)
 {
@@ -565,7 +579,7 @@ double vl_landmarks_heuristic_time(const VLLandmarks *lm, uint32_t from, uint32_
     const int n = lm->num_landmarks;
 
     /* Use SIMD with transposed layout if available */
-#if defined(__AVX__)
+#if defined(VL_HAVE_AVX)
     if (lm->time_to_t) {
         return vl_landmarks_heuristic_time_simd(lm, from, to);
     }

@@ -15,9 +15,19 @@
 #include "sh_pal.h"
 
 /* SIMD support detection */
-#if defined(__SSE2__) && !defined(__EMSCRIPTEN__)
-    #include <emmintrin.h>
-    #define CT_PNG_HAVE_SSE2 1
+#if !defined(CT_PNG_FORCE_SCALAR) && !defined(__EMSCRIPTEN__)
+    #if defined(__SSE2__) || defined(_M_X64) || \
+        (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+        #if defined(__has_include)
+            #if __has_include(<emmintrin.h>)
+                #include <emmintrin.h>
+                #define CT_PNG_HAVE_SSE2 1
+            #endif
+        #else
+            #include <emmintrin.h>
+            #define CT_PNG_HAVE_SSE2 1
+        #endif
+    #endif
 #endif
 
 /* PNG chunk types */
@@ -199,10 +209,10 @@ size_t ct_encode_png_ex(const uint8_t *pixels, int width, int height,
             /* SSE2: process 16 bytes at a time (4 pixels) */
             size_t x = 4;
             for (; x + 15 < row_bytes; x += 16) {
-                __m128i curr = _mm_loadu_si128((const __m128i *)(src_row + x));
-                __m128i left = _mm_loadu_si128((const __m128i *)(src_row + x - 4));
+                __m128i curr = _mm_loadu_si128((const void *)(src_row + x));
+                __m128i left = _mm_loadu_si128((const void *)(src_row + x - 4));
                 __m128i sub = _mm_sub_epi8(curr, left);
-                _mm_storeu_si128((__m128i *)(dst_row + x), sub);
+                _mm_storeu_si128((void *)(dst_row + x), sub);
             }
             /* Scalar remainder */
             for (; x < row_bytes; x++) {
@@ -226,10 +236,10 @@ size_t ct_encode_png_ex(const uint8_t *pixels, int width, int height,
                 /* SSE2: process 16 bytes at a time */
                 size_t x = 0;
                 for (; x + 15 < row_bytes; x += 16) {
-                    __m128i curr = _mm_loadu_si128((const __m128i *)(src_row + x));
-                    __m128i up = _mm_loadu_si128((const __m128i *)(prev_row + x));
+                    __m128i curr = _mm_loadu_si128((const void *)(src_row + x));
+                    __m128i up = _mm_loadu_si128((const void *)(prev_row + x));
                     __m128i sub = _mm_sub_epi8(curr, up);
-                    _mm_storeu_si128((__m128i *)(dst_row + x), sub);
+                    _mm_storeu_si128((void *)(dst_row + x), sub);
                 }
                 /* Scalar remainder */
                 for (; x < row_bytes; x++) {

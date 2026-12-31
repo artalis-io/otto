@@ -102,6 +102,8 @@ include ../mk/flagstamp.mk
 
 # Test binaries
 TEST_BIN = test_shared
+TEST_RENDER_BIN = test_render
+TEST_RENDER_SCALAR_BIN = test_render_scalar
 TEST_FONT_BIN = test_font
 TEST_JSON_BIN = test_sh_json
 TEST_XML_BIN = test_xml
@@ -142,7 +144,7 @@ cppcheck-all:
 	cppcheck --enable=all --suppress=missingIncludeSystem --suppress=unusedFunction \
 	  -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
 	  --std=c11 $(INCLUDES) $(SRCS)
-.PHONY: all clean test test-asan test-pal test-font test-json test-xml test-csv test-geojson test-fs test-sha256 test-eov test-pdf2struc test-protobuf test-inflate fuzz fuzz-lib fuzz-inflate fuzz-protobuf fuzz-pdf2struc fuzz-json fuzz-smoke font-compare lib debug generate-font-data help cppcheck cppcheck-all
+.PHONY: all clean test test-asan test-pal test-render test-render-scalar test-font test-json test-xml test-csv test-geojson test-fs test-sha256 test-eov test-pdf2struc test-protobuf test-inflate fuzz fuzz-lib fuzz-inflate fuzz-protobuf fuzz-pdf2struc fuzz-json fuzz-smoke font-compare lib debug generate-font-data help cppcheck cppcheck-all
 
 # Default target
 all: lib $(TEST_BIN)
@@ -163,6 +165,12 @@ $(VENDOR_DIR)/%.o: $(VENDOR_DIR)/%.c
 # Test binaries
 $(TEST_BIN): tests/test_shared.c $(LIB_FILE)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(call link_lib,.,shared) $(LDFLAGS) $(EXE_OUT)$@
+
+$(TEST_RENDER_BIN): tests/test_render.c $(LIB_FILE)
+	$(CC) $(CFLAGS) $(INCLUDES) $< $(call link_lib,.,shared) $(LDFLAGS) $(EXE_OUT)$@
+
+$(TEST_RENDER_SCALAR_BIN): tests/test_render.c src/sh_render.c include/sh_render.h
+	$(CC) $(CFLAGS) -DSH_RENDER_FORCE_SCALAR $(INCLUDES) tests/test_render.c src/sh_render.c $(LDFLAGS) $(EXE_OUT)$@
 
 $(TEST_FONT_BIN): tests/test_font.c $(LIB_FILE)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(call link_lib,.,shared) $(LDFLAGS) $(EXE_OUT)$@
@@ -192,8 +200,10 @@ $(TEST_EOV_BIN): tests/test_eov.c $(LIB_FILE)
 # test-asan is `clean test`, so anything missing from this list is never seen
 # by a sanitizer. pdf2struc was missing: the parser with the largest untrusted
 # attack surface in shared/ was the one the sanitizer job did not exercise.
-test: $(TEST_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PDF2STRUC_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN)
+test: $(TEST_BIN) $(TEST_RENDER_BIN) $(TEST_RENDER_SCALAR_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PDF2STRUC_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN)
 	./$(TEST_BIN)
+	./$(TEST_RENDER_BIN)
+	./$(TEST_RENDER_SCALAR_BIN)
 	./$(TEST_FONT_BIN)
 	./$(TEST_JSON_BIN)
 	./$(TEST_XML_BIN)
@@ -205,6 +215,14 @@ test: $(TEST_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_B
 	./$(TEST_PDF2STRUC_BIN)
 	./$(TEST_PROTOBUF_BIN)
 	./$(TEST_INFLATE_BIN)
+
+# Run sh_render parity tests only
+test-render: $(TEST_RENDER_BIN)
+	./$(TEST_RENDER_BIN)
+
+# Run sh_render parity tests with SIMD disabled (scalar backend)
+test-render-scalar: $(TEST_RENDER_SCALAR_BIN)
+	./$(TEST_RENDER_SCALAR_BIN)
 
 # Run JSON tests only
 test-json: $(TEST_JSON_BIN)
@@ -384,7 +402,7 @@ FUZZ_WORK ?= build/fuzz-corpus
 # Clean
 clean:
 	rm -f $(BUILD_STAMP)
-	rm -f $(OBJS) $(MINIZ_OBJS) $(LIB_FILE) $(TEST_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN) $(TEST_PAL_BIN) $(FONT_COMPARE_BIN) $(FUZZ_LIB) fuzz_inflate fuzz_protobuf fuzz_pdf2struc fuzz_json
+	rm -f $(OBJS) $(MINIZ_OBJS) $(LIB_FILE) $(TEST_BIN) $(TEST_RENDER_BIN) $(TEST_RENDER_SCALAR_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN) $(TEST_PAL_BIN) $(FONT_COMPARE_BIN) $(FUZZ_LIB) fuzz_inflate fuzz_protobuf fuzz_pdf2struc fuzz_json
 	@rm -f *.obj *.pdb *.ilk *.exp 2>/dev/null || true
 	rm -f $(PDF2STRUC_OBJS) $(PDF2STRUC_LIB) $(TEST_PDF2STRUC_BIN)
 	rm -f tests/soft_*.png tests/compare.html
