@@ -1708,11 +1708,10 @@ RalphLapStatus ralph_lap_solve_sparse(
         dist[i] = RALPH_LAP_INFINITY;
     }
 
-    /* Copy values, negate if maximizing (SIMD-friendly) */
+    /* Copy values, negate if maximizing (preserve RALPH_LAP_INFINITY sentinels) */
     if (objective == RALPH_LAP_MAXIMIZE) {
-        #pragma omp simd
         for (k = 0; k < nnz; k++) {
-            work_values[k] = -values[k];
+            work_values[k] = is_infinite(values[k]) ? RALPH_LAP_INFINITY : -values[k];
         }
     } else {
         memcpy(work_values, values, nnz * sizeof(double));
@@ -1740,8 +1739,9 @@ RalphLapStatus ralph_lap_solve_sparse(
         }
 
         for (k = row_ptr[i]; k < row_ptr[i + 1]; k++) {
-            j = col_idx[k];
             double cost = work_values[k];
+            if (is_infinite(cost)) continue;
+            j = col_idx[k];
 
             if (col_min_row[j] < 0 || cost < col_price[j]) {
                 col_price[j] = cost;
@@ -1797,6 +1797,7 @@ RalphLapStatus ralph_lap_solve_sparse(
             double min_reduced = RALPH_LAP_INFINITY;
 
             for (k = row_ptr[i]; k < row_ptr[i + 1]; k++) {
+                if (is_infinite(work_values[k])) continue;
                 j = col_idx[k];
                 if (j != j1) {
                     double reduced = work_values[k] - col_price[j];
@@ -1829,6 +1830,7 @@ RalphLapStatus ralph_lap_solve_sparse(
             int j1 = -1, j2 = -1;
 
             for (k = row_ptr[i]; k < row_ptr[i + 1]; k++) {
+                if (is_infinite(work_values[k])) continue;
                 j = col_idx[k];
                 double reduced = work_values[k] - col_price[j];
                 if (reduced < u1) {
@@ -1905,6 +1907,7 @@ RalphLapStatus ralph_lap_solve_sparse(
         }
 
         for (k = row_ptr[free_row]; k < row_ptr[free_row + 1]; k++) {
+            if (is_infinite(work_values[k])) continue;
             j = col_idx[k];
             dist[j] = work_values[k] - col_price[j];
             pred[j] = free_row;
@@ -1968,6 +1971,7 @@ RalphLapStatus ralph_lap_solve_sparse(
 
             /* Relax all edges from assigned_row */
             for (k = row_ptr[assigned_row]; k < row_ptr[assigned_row + 1]; k++) {
+                if (is_infinite(work_values[k])) continue;
                 int jj = col_idx[k];
                 double new_dist = work_values[k] - col_price[jj] - h;
 
@@ -3351,28 +3355,28 @@ static const double* apply_forbidden_dense(
  *
  * Scans only finite, non-forbidden entries (< RALPH_LAP_INFINITY * 0.5)
  * within the real (rows x cols) submatrix stored with row stride `stride`.
- * For dense padded matrices of size k x k, pass (cost, m, n, k).
- * For sparse flat value arrays of length nnz, pass (values, 1, nnz, nnz).
+ * For dense padded matrices of size k x k, pass (cost, m, n, k, effective_max).
+ * For sparse flat value arrays of length nnz, pass (values, 1, nnz, nnz, n).
  *
- * Returns M = 1.1 * (max_cost - min_cost) + 1.0, which is objective-agnostic
- * (negating costs for maximization preserves the range).
+ * Returns M = (0.5 * effective_edges + 0.1) * (max_cost - min_cost) + 1.0,
+ * which is objective-agnostic (negating costs for maximization preserves the
+ * range).
  * - If all finite entries are identical, range == 0.0 -> returns 1.0.
  * - If no finite entries exist (empty or all-forbidden), returns 1.0 safely
  *   without producing Inf or NaN.
  *
- * Priority dominance & overflow bounds:
- * - Priorities lie in [1, 10], so changing a single assigned row/col by
- *   delta_p >= 1 shifts the transformed objective by 2 * M * delta_p =
- *   (2.2 * range + 2.0) * delta_p in both MINIMIZE and MAXIMIZE, dominating
- *   any 1- or 2-edge cost swing <= 2 * range.
- * - Worst-case per-cell penalty is 18 * M (row_prio == 1 and col_prio == 1;
- *   dummy cells use at most 10 * M). All finite transformed entries remain
- *   strictly below the is_infinite() threshold (0.5 * RALPH_LAP_INFINITY =
- *   5e29) whenever finite input costs satisfy |c| <= 1e28 (range <= 2e28,
- *   giving |c'| <= 1e28 + 18 * (2.2e28 + 1) < 4.1e29 < 5e29).
+ * Priority dominance proof:
+ * - For any fixed matching cardinality r <= effective_edges <= min(m, n),
+ *   two feasible matchings differ in total real cost by at most r * range
+ *   (reachable via an alternating path of length r when forbidden cells or
+ *   qualifications restrict assignments).
+ * - Changing the priority sum by delta_p >= 1 shifts the transformed
+ *   objective by 2 * M * delta_p = ((effective_edges + 0.2) * range + 2.0) *
+ *   delta_p > r * range in both MINIMIZE and MAXIMIZE, strictly guaranteeing
+ *   priority dominance across arbitrary alternating paths.
  */
 static double compute_priority_penalty(
-    const double *cost, int rows, int cols, int stride
+    const double *cost, int rows, int cols, int stride, int max_edges
 ) {
     if (!cost || rows <= 0 || cols <= 0 || stride < cols) return 1.0;
 
@@ -3399,8 +3403,9 @@ static double compute_priority_penalty(
 
     if (!found) return 1.0;
 
+    int effective_edges = (max_edges > 0) ? max_edges : ((rows < cols) ? rows : cols);
     double range = max_cost - min_cost;
-    return 1.1 * range + 1.0;
+    return (0.5 * (double)effective_edges + 0.1) * range + 1.0;
 }
 
 /*
@@ -3409,24 +3414,25 @@ static double compute_priority_penalty(
  * For minimization:
  *   c'[i][j] = c[i][j] + M_row*(10-p_row[i]) + M_col*(10-p_col[j])
  *
- * For rectangular m×n problems padded to k×k:
- *   - Real cells [i<m, j<n]: transform as above
- *   - Dummy columns [i<m, j>=n]: M_row*(10-p_row[i]) (low-priority rows go here)
- *   - Dummy rows [i>=m, j<n]: M_col*(10-p_col[j]) (low-priority cols go here)
- *   - Padding [i>=m, j>=n]: 0 (dummy-to-dummy)
+ * For rectangular m×n problems padded to k×k (including cardinality bounds):
+ *   - Real cells [i<m, j<n]: transform as above (forbidden sentinels preserved)
+ *   - Dummy columns [i<m, j>=n]: M_row*p_row[i] (low-priority rows go here)
+ *   - Dummy rows [i>=m, j<n]: M_col*p_col[j] (low-priority cols go here)
+ *   - Padding [i>=m, j>=n]: untouched (RALPH_LAP_INFINITY enforces max_assignments)
  *
  * For maximization, penalties are subtracted instead of added.
  *
  * Parameters:
- *   m, n   - original problem dimensions
- *   k      - padded square dimension (k = max(m, n))
- *   cost   - k×k cost matrix (modified in-place)
+ *   m, n          - original problem dimensions
+ *   k             - padded square dimension (k = m + n - effective_max)
+ *   effective_max - real assignment count (<= min(m, n))
+ *   cost          - k×k cost matrix (modified in-place)
  *   row_prio, n_row_prio - row priorities (NULL/0 to disable)
  *   col_prio, n_col_prio - column priorities (NULL/0 to disable)
  *   objective - MINIMIZE or MAXIMIZE
  */
 static void apply_priorities_dense(
-    int m, int n, int k,
+    int m, int n, int k, int effective_max,
     double *cost,
     const int *row_prio, int n_row_prio,
     const int *col_prio, int n_col_prio,
@@ -3437,7 +3443,7 @@ static void apply_priorities_dense(
     }
 
     /* Compute penalty M from the real m x n submatrix (row stride k) */
-    double M = compute_priority_penalty(cost, m, n, k);
+    double M = compute_priority_penalty(cost, m, n, k, effective_max);
 
     /* Sign: +1 for minimization (penalty increases cost), -1 for maximization */
     double sign = (objective == RALPH_LAP_MINIMIZE) ? 1.0 : -1.0;
@@ -3477,7 +3483,7 @@ static void apply_priorities_dense(
                 double dummy_cost = (n_col_prio > 0 && col_prio) ? M * col_prio[j] : 0.0;
                 cost[i * k + j] = sign * dummy_cost;
             }
-            /* [i>=m, j>=n] = dummy-to-dummy, keep at 0 */
+            /* [i>=m, j>=n] = dummy-to-dummy, leave untouched (RALPH_LAP_INFINITY) */
         }
     }
 }
@@ -3500,7 +3506,7 @@ static void apply_priorities_sparse(
         return;
     }
 
-    double M = compute_priority_penalty(values, 1, nnz, nnz);
+    double M = compute_priority_penalty(values, 1, nnz, nnz, n);
     double sign = (objective == RALPH_LAP_MINIMIZE) ? 1.0 : -1.0;
 
     for (int i = 0; i < n; i++) {
@@ -3715,7 +3721,7 @@ static RalphLapStatus lap_solve_standard_unified(
                         memcpy(ws->work_cost, cost, nn * sizeof(double));
                     }
                     apply_priorities_dense(
-                        prob->n, prob->m, prob->n, ws->work_cost,
+                        prob->n, prob->m, prob->n, prob->n, ws->work_cost,
                         opts->row_priorities, opts->num_row_priorities,
                         opts->col_priorities, opts->num_col_priorities,
                         prob->objective
@@ -3823,11 +3829,20 @@ static RalphLapStatus lap_solve_standard_unified(
                     free(padded_row_sol);
                     status = RALPH_LAP_MEMORY_ERROR;
                 } else {
-                    /* Fill padded matrix */
+                    /* Fill padded matrix.
+                     * In a k x k matrix with k = m + n - effective_max, every
+                     * perfect matching satisfies r = effective_max + d where r
+                     * is the number of real-to-real edges and d is the number
+                     * of dummy-to-dummy edges [i >= m, j >= n]. Forbidding
+                     * dummy-to-dummy edges forces d = 0 -> r = effective_max
+                     * unconditionally (including negative costs, MAXIMIZE, and
+                     * priority penalties with p >= 6). */
                     for (int i = 0; i < k; i++) {
                         for (int j = 0; j < k; j++) {
                             if (i < m && j < n) {
                                 padded_cost[i * k + j] = cost[i * n + j];
+                            } else if (i >= m && j >= n) {
+                                padded_cost[i * k + j] = RALPH_LAP_INFINITY;
                             } else {
                                 padded_cost[i * k + j] = 0.0;
                             }
@@ -3837,7 +3852,7 @@ static RalphLapStatus lap_solve_standard_unified(
                     /* Apply priorities to padded matrix */
                     if (has_priorities) {
                         apply_priorities_dense(
-                            m, n, k, padded_cost,
+                            m, n, k, effective_max, padded_cost,
                             opts->row_priorities, opts->num_row_priorities,
                             opts->col_priorities, opts->num_col_priorities,
                             prob->objective

@@ -4543,6 +4543,254 @@ void test_priority_edge_cases(void) {
     }
 }
 
+/*
+ * Regression test: priority dominance across multi-edge alternating paths.
+ *
+ * On a 4x3 bidiagonal staircase with forbidden off-band cells, replacing
+ * priority-2 row 0 with priority-1 row 3 swings 3 real edges by 3*range = 300.
+ * A constant M = 1.1*range + 1 gives 2*M = 222 < 300 and fails dominance.
+ * Scaling M = (0.5*effective_max + 0.1)*range + 1 gives 2*M > effective_max*range.
+ */
+void test_priority_staircase_dominance(void) {
+    printf("\n=== Test: Priority - Multi-Edge Staircase Dominance ===\n");
+
+    const double INF = RALPH_LAP_INFINITY;
+
+    /* Case 1: 4x3 MINIMIZE staircase, row_prio = {2, 10, 10, 1} */
+    {
+        double cost[12] = {
+            100.0,   INF,   INF,
+              0.0, 100.0,   INF,
+              INF,   0.0, 100.0,
+              INF,   INF,   0.0
+        };
+        int row_prio[4] = {2, 10, 10, 1};
+        int row_sol[4] = {-1, -1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 4, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 4;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "4x3 MINIMIZE staircase succeeded");
+        ASSERT(row_sol[0] == 0 && row_sol[1] == 1 && row_sol[2] == 2 && row_sol[3] == -1,
+               "4x3 MINIMIZE assigns priority-2 row 0 over priority-1 row 3");
+        ASSERT_NEAR(total, 300.0, TOLERANCE, "4x3 MINIMIZE reports actual cost 300");
+    }
+
+    /* Case 2: 4x3 MAXIMIZE staircase, row_prio = {2, 10, 10, 1} */
+    {
+        double cost[12] = {
+              0.0,   INF,   INF,
+            100.0,   0.0,   INF,
+              INF, 100.0,   0.0,
+              INF,   INF, 100.0
+        };
+        int row_prio[4] = {2, 10, 10, 1};
+        int row_sol[4] = {-1, -1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 4, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 4;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "4x3 MAXIMIZE staircase succeeded");
+        ASSERT(row_sol[0] == 0 && row_sol[1] == 1 && row_sol[2] == 2 && row_sol[3] == -1,
+               "4x3 MAXIMIZE assigns priority-2 row 0 over priority-1 row 3");
+        ASSERT_NEAR(total, 0.0, TOLERANCE, "4x3 MAXIMIZE reports actual cost 0");
+    }
+
+    /* Case 3: 3x4 transpose (col priorities) MINIMIZE staircase */
+    {
+        double cost[12] = {
+            100.0,   0.0,   INF,   INF,
+              INF, 100.0,   0.0,   INF,
+              INF,   INF, 100.0,   0.0
+        };
+        int col_prio[4] = {2, 10, 10, 1};
+        int row_sol[3] = {-1, -1, -1};
+        int col_sol[4] = {-1, -1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 4,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_col_priorities = 4;
+        opts.col_priorities = col_prio;
+        RalphLapResult res = {.row_sol = row_sol, .col_sol = col_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "3x4 transpose staircase succeeded");
+        ASSERT(col_sol[0] == 0 && col_sol[1] == 1 && col_sol[2] == 2 && col_sol[3] == -1,
+               "3x4 transpose assigns priority-2 col 0 over priority-1 col 3");
+        ASSERT_NEAR(total, 300.0, TOLERANCE, "3x4 transpose reports actual cost 300");
+    }
+}
+
+/*
+ * Regression test: max_assignments must be strictly enforced when dummy-to-dummy
+ * entries would otherwise reward exceeding max_assignments (priorities >= 6,
+ * negative MINIMIZE costs, or positive MAXIMIZE costs).
+ */
+void test_cardinality_max_strict_bounds(void) {
+    printf("\n=== Test: Cardinality - Strict max_assignments Enforcement ===\n");
+
+    /* Case 1: 4x4 all-positive MINIMIZE with max=2 and all row priorities >= 6 */
+    {
+        double cost[16];
+        for (int i = 0; i < 16; i++) cost[i] = 1.0;
+        int row_prio[4] = {7, 10, 6, 8};
+        int row_sol[4] = {-1, -1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 4, .m = 4,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.max_assignments = 2;
+        opts.num_row_priorities = 4;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "4x4 high-prio max=2 succeeded");
+        int count = 0;
+        for (int i = 0; i < 4; i++) if (row_sol[i] >= 0) count++;
+        ASSERT(count == 2, "4x4 high-prio max=2 assigns exactly 2 pairs");
+        ASSERT(row_sol[1] >= 0 && row_sol[3] >= 0 && row_sol[0] == -1 && row_sol[2] == -1,
+               "4x4 high-prio max=2 selects rows 1 (prio 10) and 3 (prio 8)");
+        ASSERT_NEAR(total, 2.0, TOLERANCE, "4x4 high-prio max=2 actual cost is 2.0");
+    }
+
+    /* Case 2: 4x4 all-negative MINIMIZE with max=2 */
+    {
+        double cost[16];
+        for (int i = 0; i < 16; i++) cost[i] = -1000.0;
+        cost[0 * 4 + 0] = -1005.0;
+        cost[2 * 4 + 2] = -1004.0;
+        int row_sol[4] = {-1, -1, -1, -1};
+        double total = 0.0;
+
+        RalphLapProblem prob = {
+            .n = 4, .m = 4,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.max_assignments = 2;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "4x4 negative MINIMIZE max=2 succeeded");
+        int count = 0;
+        for (int i = 0; i < 4; i++) if (row_sol[i] >= 0) count++;
+        ASSERT(count == 2, "4x4 negative MINIMIZE max=2 assigns exactly 2 pairs");
+        ASSERT_NEAR(total, -2009.0, TOLERANCE, "4x4 negative MINIMIZE max=2 picks best 2 edges");
+    }
+
+    /* Case 3: 4x4 positive MAXIMIZE with max=2 */
+    {
+        double cost[16];
+        for (int i = 0; i < 16; i++) cost[i] = 10.0;
+        cost[1 * 4 + 3] = 50.0;
+        cost[3 * 4 + 1] = 40.0;
+        int row_sol[4] = {-1, -1, -1, -1};
+        double total = 0.0;
+
+        RalphLapProblem prob = {
+            .n = 4, .m = 4,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.max_assignments = 2;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "4x4 positive MAXIMIZE max=2 succeeded");
+        int count = 0;
+        for (int i = 0; i < 4; i++) if (row_sol[i] >= 0) count++;
+        ASSERT(count == 2, "4x4 positive MAXIMIZE max=2 assigns exactly 2 pairs");
+        ASSERT_NEAR(total, 90.0, TOLERANCE, "4x4 positive MAXIMIZE max=2 picks 50+40=90");
+    }
+}
+
+/*
+ * Regression test: native sparse MAXIMIZE (density <= 0.3) must preserve
+ * RALPH_LAP_INFINITY sentinels instead of negating them to -1e30.
+ */
+void test_sparse_maximize_forbidden_sentinel(void) {
+    printf("\n=== Test: Sparse MAXIMIZE - Forbidden Sentinel Preservation ===\n");
+
+    /* 8x8 sparse CSR, nnz = 16 (density 0.25 <= 0.3 -> native sparse JVC).
+     * Each row i has edges to i and (i+1)%8; edge (0,0) is RALPH_LAP_INFINITY. */
+    int row_ptr[9] = {0, 2, 4, 6, 8, 10, 12, 14, 16};
+    int col_idx[16] = {
+        0, 1,
+        1, 2,
+        2, 3,
+        3, 4,
+        4, 5,
+        5, 6,
+        6, 7,
+        7, 0
+    };
+    double values[16] = {
+        RALPH_LAP_INFINITY, 10.0,
+        1.0, 10.0,
+        1.0, 10.0,
+        1.0, 10.0,
+        1.0, 10.0,
+        1.0, 10.0,
+        1.0, 10.0,
+        1.0, 10.0
+    };
+    int row_prio[8] = {10, 8, 6, 4, 2, 1, 9, 5};
+    int row_sol[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    double total = -1.0;
+
+    RalphLapProblem prob = {
+        .n = 8, .m = 8,
+        .cost_type = RALPH_LAP_COST_SPARSE,
+        .sparse = {.nnz = 16, .row_ptr = row_ptr, .col_idx = col_idx, .values = values},
+        .objective = RALPH_LAP_MAXIMIZE
+    };
+    RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+    opts.num_row_priorities = 8;
+    opts.row_priorities = row_prio;
+    RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+    RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+    ASSERT(status == RALPH_LAP_SUCCESS, "8x8 sparse MAXIMIZE with INF sentinel succeeded");
+    ASSERT(row_sol[0] == 1, "Row 0 avoided forbidden edge (0,0) in native sparse MAXIMIZE");
+    ASSERT_NEAR(total, 80.0, TOLERANCE, "8x8 sparse MAXIMIZE optimal finite cost is 80.0");
+}
+
 /* ============================================================================
  * Cardinality Bounds Tests
  * ============================================================================ */
@@ -5393,6 +5641,9 @@ int main(void) {
     test_priority_forbidden_first_cell_sparse();
     test_priority_rect_stride_dominance();
     test_priority_edge_cases();
+    test_priority_staircase_dominance();
+    test_cardinality_max_strict_bounds();
+    test_sparse_maximize_forbidden_sentinel();
 
     /* Cardinality bounds tests */
     test_cardinality_max_basic();
