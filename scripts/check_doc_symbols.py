@@ -61,6 +61,8 @@ because holding them to it would be wrong rather than merely noisy:
   - docs/roadmaps/ proposes work not yet done. hose.md describes a module
     that does not exist; that is the point of it.
   - docs/business/ is strategy, and carries redaction markers.
+  - docs/audits/ holds point-in-time audit and qualification reports that
+    name external OS/toolchain symbols, benchmark profiles, and pending PRs.
 
 Measured before choosing that line: over everything, 1576 symbols across 111
 files, of which docs/archive/carta/TODO_FEATURES.md alone accounts for 104.
@@ -90,6 +92,7 @@ SKIP_DIRS = (
     'docs/archive/',
     'docs/roadmaps/',
     'docs/business/',
+    'docs/audits/',
 )
 
 # Documents that are plans rather than descriptions. Keep the reason.
