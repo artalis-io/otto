@@ -19,7 +19,7 @@ extern "C" {
 
 /* File format magic and version */
 #define LC_BINARY_MAGIC    0x4C4F4355  /* "LOCU" */
-#define LC_BINARY_VERSION  4           /* v4: zero-copy with geometry/ngrams */
+#define LC_BINARY_VERSION  5           /* v5: zero-copy with geometry/ngrams, sharp-s -> ss normalization */
 
 /* ============================================================================
  * Serialization API

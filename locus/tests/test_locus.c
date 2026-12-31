@@ -5,6 +5,7 @@
 #include "locus.h"
 #include "lc_query.h"
 #include "lc_api.h"
+#include "lc_mmap.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -573,10 +574,10 @@ TEST(normalize_composed_decomposed_and_scripts)
     ASSERT_STR_EQ(result, "angstrom oresund cankaya");
     free(result);
 
-    /* Current contract for German ß (latin1_map maps U+00DF -> 's') and Turkish İ/ı */
+    /* v5 contract for German ß (U+00DF -> "ss") and Turkish İ/ı */
     result = lc_normalize("Straße");
     ASSERT(result != NULL);
-    ASSERT_STR_EQ(result, "strase");
+    ASSERT_STR_EQ(result, "strasse");
     free(result);
 
     result = lc_normalize("\xC4\xB0stanbul \xC4\xB1rmak");  /* İstanbul ırmak */
@@ -1919,6 +1920,156 @@ TEST(api_reverse_is_unbounded)
     lc_index_free(index);
 }
 
+TEST(normalize_sharp_s_and_turkish_i)
+{
+    char buf[128];
+
+    /* German ß (U+00DF) and capital sharp S ẞ (U+1E9E) normalize to "ss" */
+    lc_normalize_to("Stra\xc3\x9f""e", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "strasse");
+
+    lc_normalize_to("Strasse", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "strasse");
+
+    lc_normalize_to("STRA\xe1\xba\x9e""E", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "strasse");
+
+    /* Direct coverage of lc_is_alnum and lc_lowercase for capital sharp S ẞ (U+1E9E) */
+    ASSERT_EQ(lc_is_alnum((const uint8_t *)"\xe1\xba\x9e"), 3);
+    char low_sharp[64];
+    strcpy(low_sharp, "STRA\xe1\xba\x9e""E");
+    lc_lowercase(low_sharp);
+    ASSERT_STR_EQ(low_sharp, "stra\xc3\x9f""e");
+
+    lc_normalize_to("Gro\xc3\x9f""glockner", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "grossglockner");
+
+    /* Idempotence */
+    char buf2[128];
+    lc_normalize_to(buf, buf2, sizeof(buf2));
+    ASSERT_STR_EQ(buf2, "grossglockner");
+
+    /* Turkish İ (U+0130) and ı (U+0131) normalize to "i" in both lowercase and diacritic paths */
+    char low[64];
+    strcpy(low, "\xc4\xb0""stanbul");
+    lc_lowercase(low);
+    ASSERT_STR_EQ(low, "istanbul");
+
+    lc_normalize_to("\xc4\xb0""stanbul", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "istanbul");
+
+    lc_normalize_to("Diyarbak\xc4\xb1""r", buf, sizeof(buf));
+    ASSERT_STR_EQ(buf, "diyarbakir");
+}
+
+TEST(search_sharp_s_equivalence)
+{
+    LCIndex *index = lc_index_create();
+    LCEntityStore *store = lc_entity_store_create(10);
+
+    LCEntity e1 = {0};
+    e1.osm_id = 1001;
+    e1.fclass = LC_CLASS_STREET;
+    e1.name = lc_entity_store_intern(store, "Bahnhofstra\xc3\x9f""e", 0);
+    e1.centroid.lat = 48.2082;
+    e1.centroid.lon = 16.3738;
+    lc_entity_store_add(store, &e1);
+
+    ASSERT_EQ(lc_index_build(index, store), LC_OK);
+
+    LCSearchOptions opts;
+    lc_search_options_default(&opts);
+    opts.fuzzy = 0;
+
+    /* Searching with ASCII "ss" finds indexed "ß" */
+    LCSearchResult r1;
+    ASSERT_EQ(lc_search(index, "Bahnhofstrasse", &opts, &r1), LC_OK);
+    ASSERT(r1.num_results >= 1);
+    const LCEntity *f1 = lc_search_get_entity(index, &r1.matches[0]);
+    ASSERT(f1 != NULL);
+    ASSERT_EQ(f1->osm_id, 1001);
+    lc_search_result_free(&r1);
+
+    /* Searching with "ß" finds indexed "ß" */
+    LCSearchResult r2;
+    ASSERT_EQ(lc_search(index, "Bahnhofstra\xc3\x9f""e", &opts, &r2), LC_OK);
+    ASSERT(r2.num_results >= 1);
+    const LCEntity *f2 = lc_search_get_entity(index, &r2.matches[0]);
+    ASSERT(f2 != NULL);
+    ASSERT_EQ(f2->osm_id, 1001);
+    lc_search_result_free(&r2);
+
+    /* Searching with uppercase "STRAẞE" finds indexed "ß" */
+    LCSearchResult r3;
+    ASSERT_EQ(lc_search(index, "BAHNHOFSTRA\xe1\xba\x9e""E", &opts, &r3), LC_OK);
+    ASSERT(r3.num_results >= 1);
+    const LCEntity *f3 = lc_search_get_entity(index, &r3.matches[0]);
+    ASSERT(f3 != NULL);
+    ASSERT_EQ(f3->osm_id, 1001);
+    lc_search_result_free(&r3);
+
+    lc_index_free(index);
+}
+
+TEST(serialize_v5_and_reject_stale_v4)
+{
+    const char *tmp_path = "test_locus_v5_compat.lcx";
+    LCIndex *index = lc_index_create();
+    LCEntityStore *store = lc_entity_store_create(10);
+
+    LCEntity e1 = {0};
+    e1.osm_id = 2002;
+    e1.fclass = LC_CLASS_STREET;
+    e1.name = lc_entity_store_intern(store, "\xc3\x96""denburger Stra\xc3\x9f""e", 0);
+    e1.centroid.lat = 47.6850;
+    e1.centroid.lon = 16.5905;
+    lc_entity_store_add(store, &e1);
+
+    ASSERT_EQ(lc_index_build(index, store), LC_OK);
+    ASSERT_EQ(lc_index_save(index, tmp_path), LC_OK);
+    ASSERT_EQ(lc_binary_version(tmp_path), (uint32_t)LC_BINARY_VERSION);
+    ASSERT_EQ(lc_binary_version(tmp_path), 5u);
+    lc_index_free(index);
+
+    /* Reload v5 via mmap and verify "ss" query matches indexed "ß" */
+    LCIndex *loaded = lc_index_mmap(tmp_path);
+    ASSERT(loaded != NULL);
+    LCSearchOptions opts;
+    lc_search_options_default(&opts);
+    opts.fuzzy = 0;
+    LCSearchResult r;
+    ASSERT_EQ(lc_search(loaded, "Odenburger Strasse", &opts, &r), LC_OK);
+    ASSERT(r.num_results >= 1);
+    ASSERT(loaded->mmap_idx != NULL);
+    ASSERT_EQ(loaded->mmap_idx->entities[r.matches[0].entity_id].osm_id, 2002u);
+    lc_search_result_free(&r);
+    lc_index_free(loaded);
+
+    /* Patch on-disk version header from 5 -> 4 (stale v4 index) and verify rejection */
+    FILE *f = fopen(tmp_path, "r+b");
+    ASSERT(f != NULL);
+    uint32_t v4 = 4;
+    ASSERT_EQ(fseek(f, 4, SEEK_SET), 0);
+    ASSERT_EQ(fwrite(&v4, sizeof(v4), 1, f), 1u);
+    fclose(f);
+
+    ASSERT_EQ(lc_binary_version(tmp_path), 4u);
+    ASSERT(lc_index_mmap(tmp_path) == NULL);
+    ASSERT(lc_index_load(tmp_path) == NULL);
+
+    /* Verify memory loader also rejects stale v4 and unknown future v6 */
+    uint8_t hdr[16] = {0};
+    uint32_t magic = LC_BINARY_MAGIC;
+    uint32_t v6 = 6;
+    memcpy(hdr, &magic, 4);
+    memcpy(hdr + 4, &v4, 4);
+    ASSERT(lc_index_load_memory(hdr, sizeof(hdr)) == NULL);
+    memcpy(hdr + 4, &v6, 4);
+    ASSERT(lc_index_load_memory(hdr, sizeof(hdr)) == NULL);
+
+    remove(tmp_path);
+}
+
 int main(void)
 {
     printf("\n=== Locus Test Suite ===\n\n");
@@ -1981,6 +2132,7 @@ int main(void)
     RUN_TEST(normalize_empty_whitespace_punctuation_and_null);
     RUN_TEST(normalize_invalid_utf8_sequences);
     RUN_TEST(normalize_idempotence_corpus);
+    RUN_TEST(normalize_sharp_s_and_turkish_i);
 
     printf("\nTrie:\n");
     RUN_TEST(trie_create);
@@ -2019,6 +2171,8 @@ int main(void)
     RUN_TEST(search_prefix);
     RUN_TEST(autocomplete);
     RUN_TEST(reverse_basic);
+    RUN_TEST(search_sharp_s_equivalence);
+    RUN_TEST(serialize_v5_and_reject_stale_v4);
 
     printf("\nQuery Parser:\n");
     RUN_TEST(query_parse_european_style);

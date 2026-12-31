@@ -690,7 +690,7 @@ LCStatus lc_index_save(const LCIndex *index, const char *path)
     /* Write header */
     LCBinaryHeaderV4 header = {
         .magic = LC_BINARY_MAGIC,
-        .version = LC_BINARY_VERSION_V4,
+        .version = LC_BINARY_VERSION_V5,
         .entity_count = index->num_entities,
         .string_pool_size = (uint32_t)pool.size,
         .trie_node_count = ts.node_count,
@@ -966,8 +966,13 @@ LCIndex *lc_index_load_memory(const uint8_t *data, size_t len)
 
     uint32_t version = magic_ptr[1];
 
-    /* Only v4 format is supported for memory loading */
-    if (version < LC_BINARY_VERSION_V4) return NULL;
+    /* Require exact v5 format (pre-normalized trie/ngrams changed in v5 for sharp-s -> ss) */
+    if (version != LC_BINARY_VERSION_V5) {
+        fprintf(stderr,
+                "locus: unsupported binary index version %u (expected %d; rebuild index from .osm.pbf)\n",
+                version, LC_BINARY_VERSION_V5);
+        return NULL;
+    }
 
     const LCBinaryHeaderV4 *header = (const LCBinaryHeaderV4 *)data;
     const LCSectionOffsetsV4 *sections = (const LCSectionOffsetsV4 *)((const char *)data + sizeof(LCBinaryHeaderV4));
@@ -1019,161 +1024,6 @@ LCIndex *lc_index_load_memory(const uint8_t *data, size_t len)
 }
 
 /* ============================================================================
- * Load Index via mmap (v3 - with entity store repopulation)
- * ============================================================================ */
-
-static LCIndex *lc_index_mmap_v3(const char *path, void *map, size_t file_size)
-{
-    (void)path;  /* Reserved for future use (error messages) */
-    const LCBinaryHeaderV3 *header = (const LCBinaryHeaderV3 *)map;
-    const LCSectionOffsetsV3 *sections = (const LCSectionOffsetsV3 *)((char *)map + sizeof(LCBinaryHeaderV3));
-
-    /* Get pointers into mapped memory */
-    const LCBinaryEntityV3 *records = (const LCBinaryEntityV3 *)((char *)map + sections->entities_offset);
-    const uint32_t *alt_name_offsets = (const uint32_t *)((char *)map + sections->alt_names_offset);
-    const char *string_pool = (const char *)map + sections->string_pool_offset;
-    const LCBinaryTrieNode *trie_nodes = (const LCBinaryTrieNode *)((char *)map + sections->trie_nodes_offset);
-    const uint32_t *trie_entity_ids = (const uint32_t *)((char *)map + sections->trie_entities_offset);
-    const uint32_t *grid_cell_offsets = (const uint32_t *)((char *)map + sections->grid_cells_offset);
-    const uint32_t *grid_entity_ids = (const uint32_t *)((char *)map + sections->grid_entities_offset);
-
-    /* Create entity store */
-    LCEntityStore *store = calloc(1, sizeof(LCEntityStore));
-    if (!store) goto error;
-
-    store->entities = calloc(header->entity_count, sizeof(LCEntity));
-    if (!store->entities) {
-        free(store);
-        goto error;
-    }
-    store->count = header->entity_count;
-    store->capacity = header->entity_count;
-
-    /* Helper to get string from pool */
-    #define GET_STRING(offset) ((offset) == NULL_OFFSET ? NULL : (char *)(string_pool + (offset)))
-
-    /* Populate entities */
-    for (uint32_t i = 0; i < header->entity_count; i++) {
-        const LCBinaryEntityV3 *r = &records[i];
-        LCEntity *e = &store->entities[i];
-
-        e->osm_id = r->osm_id;
-        e->type = (LCEntityType)r->type;
-        e->fclass = (LCFeatureClass)r->fclass;
-        e->admin_level = r->admin_level;
-        e->population = r->population;
-        e->centroid.lat = r->lat;
-        e->centroid.lon = r->lon;
-
-        e->name = GET_STRING(r->name_offset);
-        e->poi_type = GET_STRING(r->poi_type_offset);
-
-        /* Alt names */
-        e->num_alt_names = r->num_alt_names;
-        if (r->num_alt_names > 0) {
-            e->alt_names = calloc(r->num_alt_names, sizeof(char *));
-            if (e->alt_names) {
-                for (uint8_t j = 0; j < r->num_alt_names; j++) {
-                    uint32_t off = alt_name_offsets[r->alt_names_offset + j];
-                    e->alt_names[j] = GET_STRING(off);
-                }
-            }
-        }
-
-        e->address.housenumber = GET_STRING(r->housenumber_offset);
-        e->address.street = GET_STRING(r->street_offset);
-        e->address.city = GET_STRING(r->city_offset);
-        e->address.postcode = GET_STRING(r->postcode_offset);
-        e->address.state = GET_STRING(r->state_offset);
-        e->address.country = GET_STRING(r->country_offset);
-        e->address.country_code = GET_STRING(r->country_code_offset);
-    }
-    #undef GET_STRING
-
-    /* Create mmap context */
-    LCMmapContextV3 *ctx = calloc(1, sizeof(LCMmapContextV3));
-    if (!ctx) goto error_store;
-
-    ctx->map_base = map;
-    ctx->map_size = file_size;
-    ctx->fd = -1;   /* sh_map_file_readonly closed it */
-
-    /* Setup mmap'd trie */
-    ctx->trie.nodes = trie_nodes;
-    ctx->trie.entity_ids = trie_entity_ids;
-    ctx->trie.node_count = header->trie_node_count;
-
-    /* Setup mmap'd grid */
-    ctx->grid.cell_offsets = grid_cell_offsets;
-    ctx->grid.entity_ids = grid_entity_ids;
-    ctx->grid.grid_width = header->grid_width;
-    ctx->grid.grid_height = header->grid_height;
-    ctx->grid.cell_size = header->grid_cell_size;
-    ctx->grid.bounds.min_lat = header->min_lat;
-    ctx->grid.bounds.min_lon = header->min_lon;
-    ctx->grid.bounds.max_lat = header->max_lat;
-    ctx->grid.bounds.max_lon = header->max_lon;
-
-    /* Create index - but don't rebuild trie/grid! */
-    LCIndex *index = calloc(1, sizeof(LCIndex));
-    if (!index) goto error_ctx;
-
-    index->entities = store;
-    index->num_entities = header->entity_count;
-    index->bounds.min_lat = header->min_lat;
-    index->bounds.min_lon = header->min_lon;
-    index->bounds.max_lat = header->max_lat;
-    index->bounds.max_lon = header->max_lon;
-    index->mmap_ctx = ctx;
-    index->mmap_idx = NULL;
-
-    /* Trie and grid are accessed via mmap context, not these pointers */
-    index->trie = NULL;
-    index->grid = NULL;
-
-    /* Create n-gram index (needs to be rebuilt - not serialized in v3) */
-    index->ngrams = lc_ngram_create();
-    if (!index->ngrams) goto error_index;
-
-    /* Index entities in n-gram - use stack buffer for speed */
-    char norm_buf[512];
-    for (uint32_t i = 0; i < store->count; i++) {
-        const LCEntity *e = &store->entities[i];
-        if (e->name && e->name[0]) {
-            size_t len = lc_normalize_to(e->name, norm_buf, sizeof(norm_buf));
-            if (len > 0 && len < sizeof(norm_buf)) {
-                lc_ngram_index_name(index->ngrams, norm_buf, i);
-            }
-            for (uint16_t j = 0; j < e->num_alt_names; j++) {
-                if (e->alt_names[j]) {
-                    len = lc_normalize_to(e->alt_names[j], norm_buf, sizeof(norm_buf));
-                    if (len > 0 && len < sizeof(norm_buf)) {
-                        lc_ngram_index_name(index->ngrams, norm_buf, i);
-                    }
-                }
-            }
-        }
-    }
-    lc_ngram_build(index->ngrams);
-
-    return index;
-
-error_index:
-    free(index);
-error_ctx:
-    free(ctx);
-error_store:
-    for (uint32_t i = 0; i < store->count; i++) {
-        free(store->entities[i].alt_names);
-    }
-    free(store->entities);
-    free(store);
-error:
-    sh_unmap_ptr(map, file_size);
-    return NULL;
-}
-
-/* ============================================================================
  * Load Index via mmap (dispatcher)
  * ============================================================================ */
 
@@ -1202,16 +1052,18 @@ LCIndex *lc_index_mmap(const char *path)
 
     uint32_t version = magic_ptr[1];
 
-    /* Handle by version */
-    if (version >= LC_BINARY_VERSION_V4) {
+    /* Require exact v5 format so stale v3/v4 indexes (pre-normalized with ß -> s)
+     * are never silently queried with the v5 normalizer (ß -> ss), and future
+     * unknown versions are never misread as v5. */
+    if (version == LC_BINARY_VERSION_V5) {
         return lc_index_mmap_v4(path, map, file_size);
-    } else if (version >= LC_BINARY_VERSION_V3) {
-        return lc_index_mmap_v3(path, map, file_size);
-    } else {
-        /* v1/v2 - fall back to old loader */
-        sh_unmap_ptr(map, file_size);
-        return lc_index_load(path);
     }
+
+    fprintf(stderr,
+            "locus: unsupported binary index '%s' version %u (expected %d; rebuild index from .osm.pbf)\n",
+            path ? path : "<unknown>", version, LC_BINARY_VERSION_V5);
+    sh_unmap_ptr(map, file_size);
+    return NULL;
 }
 
 /* ============================================================================
@@ -1234,9 +1086,15 @@ LCIndex *lc_index_load(const char *path)
 
     if (magic != LC_BINARY_MAGIC) return NULL;
 
-    /* Use mmap for v2+ */
-    if (version >= 2) {
+    /* Dispatch v5 via mmap; reject stale v2-v4 and unknown >v5 cleanly */
+    if (version == LC_BINARY_VERSION_V5) {
         return lc_index_mmap(path);
+    }
+    if (version != 1) {
+        fprintf(stderr,
+                "locus: unsupported binary index '%s' version %u (expected %d; rebuild index from .osm.pbf)\n",
+                path, version, LC_BINARY_VERSION_V5);
+        return NULL;
     }
 
     /* v1 format - old loader */
