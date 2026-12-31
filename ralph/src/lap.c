@@ -3348,24 +3348,57 @@ static const double* apply_forbidden_dense(
 
 /*
  * Compute penalty multiplier M for priority transformation.
- * M must be large enough that priority differences dominate cost differences.
- * Returns M = 1.1 * (max_cost - min_cost) + 1.0
+ *
+ * Scans only finite, non-forbidden entries (< RALPH_LAP_INFINITY * 0.5)
+ * within the real (rows x cols) submatrix stored with row stride `stride`.
+ * For dense padded matrices of size k x k, pass (cost, m, n, k).
+ * For sparse flat value arrays of length nnz, pass (values, 1, nnz, nnz).
+ *
+ * Returns M = 1.1 * (max_cost - min_cost) + 1.0, which is objective-agnostic
+ * (negating costs for maximization preserves the range).
+ * - If all finite entries are identical, range == 0.0 -> returns 1.0.
+ * - If no finite entries exist (empty or all-forbidden), returns 1.0 safely
+ *   without producing Inf or NaN.
+ *
+ * Priority dominance & overflow bounds:
+ * - Priorities lie in [1, 10], so changing a single assigned row/col by
+ *   delta_p >= 1 shifts the transformed objective by 2 * M * delta_p =
+ *   (2.2 * range + 2.0) * delta_p in both MINIMIZE and MAXIMIZE, dominating
+ *   any 1- or 2-edge cost swing <= 2 * range.
+ * - Worst-case per-cell penalty is 18 * M (row_prio == 1 and col_prio == 1;
+ *   dummy cells use at most 10 * M). All finite transformed entries remain
+ *   strictly below the is_infinite() threshold (0.5 * RALPH_LAP_INFINITY =
+ *   5e29) whenever finite input costs satisfy |c| <= 1e28 (range <= 2e28,
+ *   giving |c'| <= 1e28 + 18 * (2.2e28 + 1) < 4.1e29 < 5e29).
  */
 static double compute_priority_penalty(
-    const double *cost, int count,
-    RalphLapObjective objective
+    const double *cost, int rows, int cols, int stride
 ) {
-    if (count <= 0) return 1.0;
+    if (!cost || rows <= 0 || cols <= 0 || stride < cols) return 1.0;
 
-    double min_cost = cost[0], max_cost = cost[0];
-    for (int i = 1; i < count; i++) {
-        if (cost[i] < RALPH_LAP_INFINITY * 0.5) {  /* Skip infinity values */
-            if (cost[i] < min_cost) min_cost = cost[i];
-            if (cost[i] > max_cost) max_cost = cost[i];
+    int found = 0;
+    double min_cost = 0.0;
+    double max_cost = 0.0;
+
+    for (int i = 0; i < rows; i++) {
+        const double *row = &cost[(size_t)i * (size_t)stride];
+        for (int j = 0; j < cols; j++) {
+            double c = row[j];
+            if (isfinite(c) && !is_infinite(c)) {
+                if (!found) {
+                    min_cost = c;
+                    max_cost = c;
+                    found = 1;
+                } else {
+                    if (c < min_cost) min_cost = c;
+                    if (c > max_cost) max_cost = c;
+                }
+            }
         }
     }
 
-    /* For maximization, we negate costs, so range is the same */
+    if (!found) return 1.0;
+
     double range = max_cost - min_cost;
     return 1.1 * range + 1.0;
 }
@@ -3403,8 +3436,8 @@ static void apply_priorities_dense(
         return;  /* No priorities to apply */
     }
 
-    /* Compute penalty M from the real cost range */
-    double M = compute_priority_penalty(cost, m * n, objective);
+    /* Compute penalty M from the real m x n submatrix (row stride k) */
+    double M = compute_priority_penalty(cost, m, n, k);
 
     /* Sign: +1 for minimization (penalty increases cost), -1 for maximization */
     double sign = (objective == RALPH_LAP_MINIMIZE) ? 1.0 : -1.0;
@@ -3426,8 +3459,10 @@ static void apply_priorities_dense(
 
             /* Handle different regions of the padded matrix */
             if (i < m && j < n) {
-                /* Real cell: apply both penalties */
-                cost[i * k + j] += sign * (row_penalty + col_penalty);
+                /* Real cell: apply both penalties, leaving forbidden sentinels intact */
+                if (!is_infinite(cost[i * k + j])) {
+                    cost[i * k + j] += sign * (row_penalty + col_penalty);
+                }
             } else if (i < m && j >= n) {
                 /* Dummy column (row i may be left unassigned).
                  * High-priority rows should avoid dummies (expensive).
@@ -3465,7 +3500,7 @@ static void apply_priorities_sparse(
         return;
     }
 
-    double M = compute_priority_penalty(values, nnz, objective);
+    double M = compute_priority_penalty(values, 1, nnz, nnz);
     double sign = (objective == RALPH_LAP_MINIMIZE) ? 1.0 : -1.0;
 
     for (int i = 0; i < n; i++) {
@@ -3475,6 +3510,7 @@ static void apply_priorities_sparse(
         }
 
         for (int k = row_ptr[i]; k < row_ptr[i + 1]; k++) {
+            if (is_infinite(values[k])) continue;
             int j = col_idx[k];
             double col_penalty = 0.0;
             if (n_col_prio > 0 && col_prio) {
@@ -3693,7 +3729,10 @@ static RalphLapStatus lap_solve_standard_unified(
                     if (result->col_sol) result->col_sol[0] = 0;
                     if (result->u) result->u[0] = cost[0];
                     if (result->v) result->v[0] = 0.0;
-                    if (result->costs) result->costs[0] = cost[0];
+                    if (result->costs) {
+                        result->costs[0] = (has_priorities && !is_infinite(cost[0]))
+                                           ? prob->dense_cost[0] : cost[0];
+                    }
                     status = RALPH_LAP_SUCCESS;
                 } else {
                     /* Check if warm start is requested and applicable */

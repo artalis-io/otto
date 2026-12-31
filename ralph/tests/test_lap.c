@@ -4024,6 +4024,525 @@ void test_priority_sparse(void) {
     ASSERT_NEAR(total, 5.0, TOLERANCE, "Optimal cost = 5");
 }
 
+/*
+ * Regression test: compute_priority_penalty() must not seed min/max with
+ * cost[0] == RALPH_LAP_INFINITY, and apply_priorities_dense() must preserve
+ * forbidden sentinel entries without modifying them.
+ */
+void test_priority_forbidden_first_cell_dense(void) {
+    printf("\n=== Test: Priority - Forbidden First Cell (Dense) ===\n");
+
+    /* Case 1: 2x2 minimize with forbidden (0,0), unique feasible optimum (0->1, 1->0) = 3.0 */
+    {
+        double cost[4] = {RALPH_LAP_INFINITY, 1.0, 2.0, 3.0};
+        int row_prio[2] = {10, 1};
+        int row_sol[2] = {-1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 2, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 2;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "2x2 min with cost[0]=INF succeeded");
+        ASSERT(row_sol[0] == 1 && row_sol[1] == 0, "2x2 min avoided forbidden (0,0)");
+        ASSERT_NEAR(total, 3.0, TOLERANCE, "2x2 min total cost = 3.0");
+    }
+
+    /* Case 2: 2x2 maximize with forbidden (0,0) and row_prio={1,10}.
+     * Previously, M=1.1e30 caused cost[0] -= 9.9e30 -> -8.9e30, un-forbidding (0,0)
+     * and assigning the forbidden edge! */
+    {
+        double cost[4] = {RALPH_LAP_INFINITY, 1.0, 2.0, 3.0};
+        int row_prio[2] = {1, 10};
+        int row_sol[2] = {-1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 2, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 2;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "2x2 max with cost[0]=INF succeeded");
+        ASSERT(row_sol[0] == 1 && row_sol[1] == 0, "2x2 max did not un-forbid (0,0)");
+        ASSERT_NEAR(total, 3.0, TOLERANCE, "2x2 max total cost = 3.0");
+    }
+
+    /* Case 3: 3x3 minimize with cost[0]=INF and row_prio={10,1,1}.
+     * Previously, M=1.1e30 added 9.9e30 to rows 1 and 2, obliterating finite
+     * cost differences (ULP ~1.3e15) and returning suboptimal cost 102.0. */
+    {
+        double cost[9] = {
+            RALPH_LAP_INFINITY, 1.0, 2.0,
+            100.0, 1.0, 100.0,
+            1.0, 100.0, 100.0
+        };
+        int row_prio[3] = {10, 1, 1};
+        int row_sol[3] = {-1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "3x3 min with cost[0]=INF succeeded");
+        ASSERT(row_sol[0] == 2 && row_sol[1] == 1 && row_sol[2] == 0,
+               "3x3 min preserved finite cost precision");
+        ASSERT_NEAR(total, 4.0, TOLERANCE, "3x3 min optimal cost = 4.0");
+    }
+
+    /* Case 4: 2x2 maximize with explicit opts.forbidden on (0,0) */
+    {
+        double cost[4] = {100.0, 1.0, 2.0, 3.0};
+        int row_prio[2] = {1, 10};
+        int forb_r[1] = {0};
+        int forb_c[1] = {0};
+        int row_sol[2] = {-1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 2, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 2;
+        opts.row_priorities = row_prio;
+        opts.num_forbidden = 1;
+        opts.forbidden_rows = forb_r;
+        opts.forbidden_cols = forb_c;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "2x2 max with explicit forbidden (0,0) succeeded");
+        ASSERT(row_sol[0] == 1 && row_sol[1] == 0, "2x2 max respected explicit forbidden (0,0)");
+        ASSERT_NEAR(total, 3.0, TOLERANCE, "2x2 max explicit forbidden cost = 3.0");
+    }
+}
+
+/*
+ * Regression test: sparse prioritized LAP with values[0] == RALPH_LAP_INFINITY
+ * in both native sparse (density <= 0.3) and dense-fallback sparse paths.
+ */
+void test_priority_forbidden_first_cell_sparse(void) {
+    printf("\n=== Test: Priority - Forbidden First Cell (Sparse) ===\n");
+
+    /* Case 1: 8x8 native sparse (nnz=16, density=0.25 <= 0.3) with values[0]=INF.
+     * Previously, M=1.1e30 pushed row 1..7 reduced costs above RALPH_LAP_INFINITY,
+     * causing native sparse Phase 3 to falsely return RALPH_LAP_INFEASIBLE. */
+    {
+        int row_ptr[9];
+        int col_idx[16];
+        double values[16];
+        int idx = 0;
+        for (int i = 0; i < 8; i++) {
+            row_ptr[i] = idx;
+            col_idx[idx] = i;
+            values[idx] = (i == 0) ? RALPH_LAP_INFINITY : 2.0;
+            idx++;
+            col_idx[idx] = (i + 1) % 8;
+            values[idx] = 1.0;
+            idx++;
+        }
+        row_ptr[8] = idx;
+
+        int row_prio[8] = {10, 1, 1, 1, 1, 1, 1, 1};
+        int row_sol[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 8, .m = 8,
+            .cost_type = RALPH_LAP_COST_SPARSE,
+            .sparse = {.nnz = 16, .row_ptr = row_ptr, .col_idx = col_idx, .values = values},
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 8;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "8x8 native sparse with values[0]=INF succeeded");
+        ASSERT(row_sol[0] == 1, "8x8 native sparse avoided forbidden (0,0)");
+        ASSERT_NEAR(total, 8.0, TOLERANCE, "8x8 native sparse optimal cost = 8.0");
+    }
+
+    /* Case 2: 3x3 dense-fallback sparse (density=1.0 > 0.3) with values[0]=INF */
+    {
+        int row_ptr[4] = {0, 3, 6, 9};
+        int col_idx[9] = {0, 1, 2, 0, 1, 2, 0, 1, 2};
+        double values[9] = {
+            RALPH_LAP_INFINITY, 1.0, 2.0,
+            100.0, 1.0, 100.0,
+            1.0, 100.0, 100.0
+        };
+        int row_prio[3] = {10, 1, 1};
+        int row_sol[3] = {-1, -1, -1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 3,
+            .cost_type = RALPH_LAP_COST_SPARSE,
+            .sparse = {.nnz = 9, .row_ptr = row_ptr, .col_idx = col_idx, .values = values},
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "3x3 sparse with values[0]=INF succeeded");
+        ASSERT(row_sol[0] == 2 && row_sol[1] == 1 && row_sol[2] == 0,
+               "3x3 sparse preserved finite cost precision");
+        ASSERT_NEAR(total, 4.0, TOLERANCE, "3x3 sparse optimal cost = 4.0");
+    }
+}
+
+/*
+ * Regression test: apply_priorities_dense() must scan the real m x n submatrix
+ * with row stride k (not a flat m*n prefix) so priority dominance holds for
+ * rectangular matrices (m > n, m < n) and cardinality-padded matrices (k > n).
+ */
+void test_priority_rect_stride_dominance(void) {
+    printf("\n=== Test: Priority - Rectangular Stride Dominance ===\n");
+
+    /* Case 1: 3x1 minimize (m=3, n=1, k=3), costs={1, 1, 1000}, prio={1, 1, 10}.
+     * Previously scanned only padded[0..2]={1,0,0}, giving M=2.1 and assigning row 1. */
+    {
+        double cost[3] = {1.0, 1.0, 1000.0};
+        int row_prio[3] = {1, 1, 10};
+        int row_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "3x1 min succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == -1 && row_sol[2] == 0,
+               "3x1 min assigned high-priority row 2 despite cost 1000");
+        ASSERT_NEAR(total, 1000.0, TOLERANCE, "3x1 min total cost = 1000.0");
+    }
+
+    /* Case 2: 3x1 maximize (m=3, n=1, k=3), costs={1, 1000, 1}, prio={1, 1, 10} */
+    {
+        double cost[3] = {1.0, 1000.0, 1.0};
+        int row_prio[3] = {1, 1, 10};
+        int row_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "3x1 max succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == -1 && row_sol[2] == 0,
+               "3x1 max assigned high-priority row 2 despite low value 1");
+        ASSERT_NEAR(total, 1.0, TOLERANCE, "3x1 max total value = 1.0");
+    }
+
+    /* Case 3: 1x3 minimize and maximize (m < n) with column priorities */
+    {
+        double cost_min[3] = {1.0, 1.0, 1000.0};
+        double cost_max[3] = {1000.0, 1000.0, 1.0};
+        int col_prio[3] = {1, 1, 10};
+        int row_sol[1] = {-9};
+        int col_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_col_priorities = 3;
+        opts.col_priorities = col_prio;
+        RalphLapResult res = {.row_sol = row_sol, .col_sol = col_sol, .costs = &total};
+
+        RalphLapProblem prob_min = {
+            .n = 1, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost_min,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapStatus s1 = ralph_lap_solve_ex(&prob_min, &opts, &res, NULL);
+        ASSERT(s1 == RALPH_LAP_SUCCESS, "1x3 min succeeded");
+        ASSERT(row_sol[0] == 2 && col_sol[2] == 0, "1x3 min assigned high-priority col 2");
+        ASSERT_NEAR(total, 1000.0, TOLERANCE, "1x3 min total cost = 1000.0");
+
+        row_sol[0] = -9;
+        col_sol[0] = -9; col_sol[1] = -9; col_sol[2] = -9;
+        total = -1.0;
+
+        RalphLapProblem prob_max = {
+            .n = 1, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost_max,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapStatus s2 = ralph_lap_solve_ex(&prob_max, &opts, &res, NULL);
+        ASSERT(s2 == RALPH_LAP_SUCCESS, "1x3 max succeeded");
+        ASSERT(row_sol[0] == 2 && col_sol[2] == 0, "1x3 max assigned high-priority col 2");
+        ASSERT_NEAR(total, 1.0, TOLERANCE, "1x3 max total value = 1.0");
+    }
+
+    /* Case 4: 2x2 square with max_assignments=1 (k=3 > n=2) */
+    {
+        double cost[4] = {1.0, 1.0, RALPH_LAP_INFINITY, 1000.0};
+        int row_prio[2] = {1, 10};
+        int row_sol[2] = {-9, -9};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 2, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.max_assignments = 1;
+        opts.num_row_priorities = 2;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "2x2 max_assignments=1 succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == 1,
+               "2x2 max_assignments=1 assigned high-priority row 1 to col 1");
+        ASSERT_NEAR(total, 1000.0, TOLERANCE, "2x2 max_assignments=1 cost = 1000.0");
+    }
+
+    /* Case 5: 2x3 rectangular with max_assignments=1 (k=4 > n=3) and col priorities */
+    {
+        double cost[6] = {
+            1.0, 1.0, RALPH_LAP_INFINITY,
+            1.0, 1.0, 1000.0
+        };
+        int col_prio[3] = {1, 1, 10};
+        int row_sol[2] = {-9, -9};
+        int col_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 2, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.max_assignments = 1;
+        opts.num_col_priorities = 3;
+        opts.col_priorities = col_prio;
+        RalphLapResult res = {.row_sol = row_sol, .col_sol = col_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "2x3 max_assignments=1 succeeded");
+        ASSERT(col_sol[0] == -1 && col_sol[1] == -1 && col_sol[2] == 1,
+               "2x3 max_assignments=1 assigned high-priority col 2 to row 1");
+        ASSERT_NEAR(total, 1000.0, TOLERANCE, "2x3 max_assignments=1 cost = 1000.0");
+    }
+}
+
+/*
+ * Edge cases for priority penalty computation:
+ * - All entries forbidden (no finite costs) -> safe M=1.0, no Inf/NaN
+ * - Single finite entry -> range=0 -> M=1.0
+ * - All identical finite costs -> range=0 -> M=1.0 (min and max)
+ * - 1x1 square with priorities -> returns original cost, not transformed cost
+ */
+void test_priority_edge_cases(void) {
+    printf("\n=== Test: Priority - Edge Cases ===\n");
+
+    /* Case 1: All-forbidden 3x2 rectangular with min_assignments=1 -> INFEASIBLE */
+    {
+        double cost[6] = {
+            RALPH_LAP_INFINITY, RALPH_LAP_INFINITY,
+            RALPH_LAP_INFINITY, RALPH_LAP_INFINITY,
+            RALPH_LAP_INFINITY, RALPH_LAP_INFINITY
+        };
+        int row_prio[3] = {10, 5, 1};
+        int row_sol[3] = {-9, -9, -9};
+        double total = 0.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        opts.min_assignments = 1;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_INFEASIBLE, "All-forbidden 3x2 with min_assignments=1 is INFEASIBLE");
+    }
+
+    /* Case 2: Single finite entry in 3x2 rectangular (all others INF) */
+    {
+        double cost[6] = {
+            RALPH_LAP_INFINITY, RALPH_LAP_INFINITY,
+            RALPH_LAP_INFINITY, RALPH_LAP_INFINITY,
+            RALPH_LAP_INFINITY, 42.0
+        };
+        int row_prio[3] = {10, 5, 1};
+        int row_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 2,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        opts.min_assignments = 1;
+        opts.max_assignments = 1;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "Single finite entry 3x2 succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == -1 && row_sol[2] == 1,
+               "Single finite entry (2,1) selected");
+        ASSERT_NEAR(total, 42.0, TOLERANCE, "Single finite entry cost = 42.0");
+    }
+
+    /* Case 3: All identical finite costs (range == 0 -> M == 1.0) for min & max */
+    {
+        double cost[3] = {7.5, 7.5, 7.5};
+        int row_prio[3] = {1, 10, 5};
+        int row_sol[3] = {-9, -9, -9};
+        double total = -1.0;
+
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 3;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapProblem prob_min = {
+            .n = 3, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapStatus s1 = ralph_lap_solve_ex(&prob_min, &opts, &res, NULL);
+        ASSERT(s1 == RALPH_LAP_SUCCESS, "Identical costs 3x1 min succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == 0 && row_sol[2] == -1,
+               "Identical costs 3x1 min selected highest-priority row 1");
+        ASSERT_NEAR(total, 7.5, TOLERANCE, "Identical costs 3x1 min cost = 7.5");
+
+        row_sol[0] = -9; row_sol[1] = -9; row_sol[2] = -9;
+        total = -1.0;
+
+        RalphLapProblem prob_max = {
+            .n = 3, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapStatus s2 = ralph_lap_solve_ex(&prob_max, &opts, &res, NULL);
+        ASSERT(s2 == RALPH_LAP_SUCCESS, "Identical costs 3x1 max succeeded");
+        ASSERT(row_sol[0] == -1 && row_sol[1] == 0 && row_sol[2] == -1,
+               "Identical costs 3x1 max selected highest-priority row 1");
+        ASSERT_NEAR(total, 7.5, TOLERANCE, "Identical costs 3x1 max value = 7.5");
+    }
+
+    /* Case 4: 1x1 square with priorities returns original cost */
+    {
+        double cost[1] = {5.0};
+        int row_prio[1] = {1};
+        int row_sol[1] = {-1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 1, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 1;
+        opts.row_priorities = row_prio;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "1x1 with priority succeeded");
+        ASSERT(row_sol[0] == 0, "1x1 row 0 assigned to col 0");
+        ASSERT_NEAR(total, 5.0, TOLERANCE, "1x1 returned original cost 5.0");
+    }
+
+    /* Case 5: 1x1 square with finite dense_cost, explicit forbidden (0,0), and priority
+     * must preserve the forbidden infinity sentinel in result->costs[0] */
+    {
+        double cost[1] = {5.0};
+        int row_prio[1] = {1};
+        int forb_r[1] = {0};
+        int forb_c[1] = {0};
+        int row_sol[1] = {-1};
+        double total = -1.0;
+
+        RalphLapProblem prob = {
+            .n = 1, .m = 1,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = cost,
+            .objective = RALPH_LAP_MINIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_row_priorities = 1;
+        opts.row_priorities = row_prio;
+        opts.num_forbidden = 1;
+        opts.forbidden_rows = forb_r;
+        opts.forbidden_cols = forb_c;
+        RalphLapResult res = {.row_sol = row_sol, .costs = &total};
+
+        RalphLapStatus status = ralph_lap_solve_ex(&prob, &opts, &res, NULL);
+        ASSERT(status == RALPH_LAP_SUCCESS, "1x1 forbidden + priority completed");
+        ASSERT(row_sol[0] == 0, "1x1 forbidden + priority row 0 assigned to col 0");
+        ASSERT(total >= RALPH_LAP_INFINITY * 0.5,
+               "1x1 forbidden + priority preserved infinity sentinel");
+    }
+}
+
 /* ============================================================================
  * Cardinality Bounds Tests
  * ============================================================================ */
@@ -4870,6 +5389,10 @@ int main(void) {
     test_priority_with_forbidden();
     test_priority_invalid();
     test_priority_sparse();
+    test_priority_forbidden_first_cell_dense();
+    test_priority_forbidden_first_cell_sparse();
+    test_priority_rect_stride_dominance();
+    test_priority_edge_cases();
 
     /* Cardinality bounds tests */
     test_cardinality_max_basic();
