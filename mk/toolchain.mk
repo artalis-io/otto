@@ -293,10 +293,30 @@ ifeq ($(UNAME_S),Darwin)
   CC_OMP      := -Xclang -fopenmp -I$(OMP_PREFIX)/include
   CC_OMP_SIMD :=
   LD_OMP      := -L$(OMP_PREFIX)/lib -lomp
-  LD_PIE    :=
-  LD_RELRO  :=
-  LD_PLATFORM :=
-  LD_KEEL_PLATFORM :=
+  LD_PIE      :=
+  LD_RELRO    :=
+  # Homebrew GCC on macOS invokes Apple ld with `-platform_version macos <minos> 0.0`,
+  # leaving LC_BUILD_VERSION sdk = n/a. On macOS 15+/26, libmalloc gates its unified
+  # xzone allocator on a non-zero SDK version; sdk = n/a falls back to the legacy
+  # magazine+nano allocator (~2x slower and ~2.5-3x higher RSS on allocation-heavy
+  # workloads such as Surge). Dynamically pass GCC's own deployment target and the
+  # active SDK version when linking with GNU GCC (no-op for Clang/FTLC or if xcrun
+  # is unavailable; never hardcodes OS or SDK versions).
+  CC_IS_DARWIN_GCC := $(shell $(CC) -dM -E - < /dev/null 2>/dev/null | awk '/__GNUC__/{g=1} /__clang__/{c=1} /__FTLC__/{f=1} END{if (g && !c && !f) print 1}')
+  ifeq ($(CC_IS_DARWIN_GCC),1)
+    DARWIN_SDK_VER := $(shell xcrun --show-sdk-version 2>/dev/null)
+    DARWIN_MINOS   := $(or $(MACOSX_DEPLOYMENT_TARGET),$(shell $(CC) -dM -E - < /dev/null 2>/dev/null | awk '/__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__/ { v=$$3; printf "%d.%d", int(v/10000), int((v%10000)/100) }'))
+    ifneq ($(and $(DARWIN_MINOS),$(DARWIN_SDK_VER)),)
+      LD_PLATFORM      := -Wl,-platform_version,macos,$(DARWIN_MINOS),$(DARWIN_SDK_VER)
+      LD_KEEL_PLATFORM := $(LD_PLATFORM)
+    else
+      LD_PLATFORM      :=
+      LD_KEEL_PLATFORM :=
+    endif
+  else
+    LD_PLATFORM      :=
+    LD_KEEL_PLATFORM :=
+  endif
 else ifneq (,$(findstring MINGW,$(UNAME_S)))
   # Windows/MinGW: -z relro/now are ELF-only and MinGW ld rejects them outright.
   # bcrypt and ws2_32 come from libshared's use of sh_pal.
