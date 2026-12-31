@@ -415,8 +415,6 @@ char *lc_normalize_whitespace(char *str)
             for (int i = 0; i < char_len; i++) {
                 *w++ = *p++;
             }
-            p -= char_len;  /* We'll advance below */
-            p += char_len;
             in_space = 0;
         }
     }
@@ -441,18 +439,13 @@ char *lc_remove_punctuation(char *str)
         /* Clamped length: never advances past the NUL on truncated input. */
         int char_len = utf8_seq_len(p);
 
-        /* Keep if alphanumeric or space */
-        int is_alnum = lc_is_alnum(p);
-        int is_space = lc_is_space(p);
-
-        if (is_alnum > 0) {
+        /* Keep alphanumeric; replace whitespace and punctuation with ASCII space
+         * to preserve word boundaries. */
+        if (lc_is_alnum(p) > 0) {
             for (int i = 0; i < char_len; i++) {
                 *w++ = p[i];
             }
-        } else if (is_space > 0) {
-            *w++ = ' ';
         } else {
-            /* Replace punctuation with space (to preserve word boundaries) */
             *w++ = ' ';
         }
 
