@@ -150,16 +150,19 @@ int main(int argc, char **argv) {
             bks = sg_bks_find(bks_entries, bks_count, case_key);
         }
 
+        double distance_gap_pct = 0.0;
+        int has_valid_bks = (bks != NULL && bks->distance > 0.0);
+
         if (bks) {
-            double gap = (distance - bks->distance) * 100.0 / bks->distance;
             snprintf(bks_veh_buf, sizeof(bks_veh_buf), "%u", bks->vehicles);
             snprintf(bks_dist_buf, sizeof(bks_dist_buf), "%.2f", bks->distance);
-            snprintf(dist_gap_buf, sizeof(dist_gap_buf), "%+.1f", gap);
             bks_veh_str = bks_veh_buf;
             bks_dist_str = bks_dist_buf;
-            dist_gap_str = dist_gap_buf;
-            compared_count++;
-            sum_distance_gap += gap;
+            if (has_valid_bks) {
+                distance_gap_pct = (distance - bks->distance) * 100.0 / bks->distance;
+                snprintf(dist_gap_buf, sizeof(dist_gap_buf), "%+.1f", distance_gap_pct);
+                dist_gap_str = dist_gap_buf;
+            }
         }
 
         printf("%-16s %-9s %-8.3f %-6u %-6u %-10.2f %-5s %-10s %-8s\n",
@@ -171,7 +174,7 @@ int main(int argc, char **argv) {
                     cases[i].name, sg_bench_status_name(solve_status), elapsed,
                     request_count, vehicles, unassigned, distance,
                     bks ? bks_veh_buf : "", bks ? bks_dist_buf : "",
-                    bks ? dist_gap_buf : "");
+                    has_valid_bks ? dist_gap_buf : "");
         }
 
         if (show_telemetry && (solve_status == SG_STATUS_OK || solve_status == SG_STATUS_LIMIT)) {
@@ -202,6 +205,10 @@ int main(int argc, char **argv) {
             sum_distance += distance;
             sum_vehicles += (double)vehicles;
             sum_unassigned += (double)unassigned;
+            if (has_valid_bks) {
+                compared_count++;
+                sum_distance_gap += distance_gap_pct;
+            }
         } else {
             failed_count++;
         }

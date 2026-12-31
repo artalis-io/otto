@@ -9,6 +9,7 @@
 #define SURGE_SG_BENCH_UTILS_H
 
 #include "surge.h"
+#include "sh_pal.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -16,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 /* ---- Types ---- */
 
@@ -302,9 +302,7 @@ static void sg_free_bench_cases(SGBenchCase *cases, int count) {
 /* ---- Common Helpers ---- */
 
 static double sg_bench_now(void) {
-    struct timespec ts;
-    timespec_get(&ts, TIME_UTC);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)sh_monotonic_ns() * 1e-9;
 }
 
 static const char *sg_bench_status_name(SGStatus status) {

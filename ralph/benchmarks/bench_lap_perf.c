@@ -4,47 +4,52 @@
  * Measures JVC solver performance across problem sizes and compares with LP.
  */
 
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
-#include <time.h>
 #include "lap.h"
+#include "sh_pal.h"
 
-/* High-resolution timing */
-#ifdef _WIN32
-#include <windows.h>
+/* High-resolution monotonic timing */
 static double get_time_ms(void) {
-    LARGE_INTEGER freq, count;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&count);
-    return (double)count.QuadPart / freq.QuadPart * 1000.0;
+    return (double)sh_monotonic_ns() * 1e-6;
 }
-#else
-#include <sys/time.h>
-static double get_time_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
+
+/* Portable deterministic SplitMix64 PRNG */
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
 }
-#endif
+
+static double splitmix64_unit(uint64_t *state) {
+    return (double)(splitmix64_next(state) >> 11) * (1.0 / 9007199254740992.0);
+}
 
 /* Problem generators */
-static void generate_random(int n, double *cost, unsigned int seed) {
-    srand(seed);
+static void generate_random(int n, double *cost, uint64_t seed) {
+    uint64_t rng = seed;
     for (int i = 0; i < n * n; i++) {
-        cost[i] = (rand() % 10000) / 100.0;
+        cost[i] = (double)(splitmix64_next(&rng) % 10000ULL) / 100.0;
     }
 }
 
-static void generate_geometric(int n, double *cost, unsigned int seed) {
-    srand(seed);
-    double *x = malloc(n * sizeof(double));
-    double *y = malloc(n * sizeof(double));
+static void generate_geometric(int n, double *cost, uint64_t seed) {
+    uint64_t rng = seed;
+    double *x = malloc((size_t)n * sizeof(double));
+    double *y = malloc((size_t)n * sizeof(double));
+    if (!x || !y) {
+        free(x);
+        free(y);
+        return;
+    }
 
     for (int i = 0; i < n; i++) {
-        x[i] = (double)rand() / RAND_MAX * 100.0;
-        y[i] = (double)rand() / RAND_MAX * 100.0;
+        x[i] = splitmix64_unit(&rng) * 100.0;
+        y[i] = splitmix64_unit(&rng) * 100.0;
     }
 
     for (int i = 0; i < n; i++) {
@@ -69,9 +74,15 @@ typedef struct {
 } BenchResult;
 
 static BenchResult bench_jvc(int n, double *cost, int warmup, int trials) {
-    BenchResult result = {1e9, 0, 0, 0, 1};
-    int *row_sol = malloc(n * sizeof(int));
-    double cost_val;
+    BenchResult result = {1e9, 0.0, 0.0, 0.0, 1};
+    int *row_sol = malloc((size_t)n * sizeof(int));
+    if (!row_sol || trials <= 0) {
+        free(row_sol);
+        result.min_ms = 0.0;
+        result.valid = 0;
+        return result;
+    }
+    double cost_val = 0.0;
 
     /* Warmup */
     for (int i = 0; i < warmup; i++) {
@@ -79,7 +90,8 @@ static BenchResult bench_jvc(int n, double *cost, int warmup, int trials) {
     }
 
     /* Timed runs */
-    double total = 0;
+    double total = 0.0;
+    int completed = 0;
     for (int i = 0; i < trials; i++) {
         double start = get_time_ms();
         RalphLapStatus status = ralph_lap_solve(n, cost, RALPH_LAP_MINIMIZE,
@@ -92,16 +104,25 @@ static BenchResult bench_jvc(int n, double *cost, int warmup, int trials) {
         }
 
         total += elapsed;
+        completed++;
         if (elapsed < result.min_ms) result.min_ms = elapsed;
         if (elapsed > result.max_ms) result.max_ms = elapsed;
     }
 
-    result.avg_ms = total / trials;
-    result.total_cost = cost_val;
+    if (completed > 0) {
+        result.avg_ms = total / (double)completed;
+        result.total_cost = cost_val;
+    } else {
+        result.min_ms = 0.0;
+        result.avg_ms = 0.0;
+        result.total_cost = 0.0;
+    }
 
     /* Verify solution */
-    if (result.valid) {
+    if (result.valid && completed > 0) {
         result.valid = ralph_lap_verify(n, cost, row_sol, NULL);
+    } else {
+        result.valid = 0;
     }
 
     free(row_sol);
@@ -109,12 +130,19 @@ static BenchResult bench_jvc(int n, double *cost, int warmup, int trials) {
 }
 
 static BenchResult bench_lp(int n, double *cost, int trials) {
-    BenchResult result = {1e9, 0, 0, 0, 1};
-    int *row_sol = malloc(n * sizeof(int));
-    double cost_val;
+    BenchResult result = {1e9, 0.0, 0.0, 0.0, 1};
+    int *row_sol = malloc((size_t)n * sizeof(int));
+    if (!row_sol || trials <= 0) {
+        free(row_sol);
+        result.min_ms = 0.0;
+        result.valid = 0;
+        return result;
+    }
+    double cost_val = 0.0;
 
     /* LP is slow, fewer trials */
-    double total = 0;
+    double total = 0.0;
+    int completed = 0;
     for (int i = 0; i < trials; i++) {
         double start = get_time_ms();
         RalphLapStatus status = ralph_lap_solve_lp(n, cost, RALPH_LAP_MINIMIZE,
@@ -127,12 +155,20 @@ static BenchResult bench_lp(int n, double *cost, int trials) {
         }
 
         total += elapsed;
+        completed++;
         if (elapsed < result.min_ms) result.min_ms = elapsed;
         if (elapsed > result.max_ms) result.max_ms = elapsed;
     }
 
-    result.avg_ms = total / trials;
-    result.total_cost = cost_val;
+    if (completed > 0) {
+        result.avg_ms = total / (double)completed;
+        result.total_cost = cost_val;
+    } else {
+        result.min_ms = 0.0;
+        result.avg_ms = 0.0;
+        result.total_cost = 0.0;
+        result.valid = 0;
+    }
 
     free(row_sol);
     return result;
@@ -150,11 +186,15 @@ static void print_row(int n, BenchResult jvc, BenchResult lp, int skip_lp) {
     if (skip_lp) {
         printf("│ %6d │ %7.3f %8.3f %8.3f   %s   │       N/A           │    N/A   │\n",
                n, jvc.min_ms, jvc.avg_ms, jvc.max_ms, jvc.valid ? "✓" : "✗");
-    } else {
+    } else if (jvc.valid && lp.valid && jvc.avg_ms > 0.0) {
         double speedup = lp.avg_ms / jvc.avg_ms;
         printf("│ %6d │ %7.3f %8.3f %8.3f   %s   │ %9.2f   %s   │ %6.1fx  │\n",
                n, jvc.min_ms, jvc.avg_ms, jvc.max_ms, jvc.valid ? "✓" : "✗",
                lp.avg_ms, lp.valid ? "✓" : "✗", speedup);
+    } else {
+        printf("│ %6d │ %7.3f %8.3f %8.3f   %s   │ %9.2f   %s   │    N/A   │\n",
+               n, jvc.min_ms, jvc.avg_ms, jvc.max_ms, jvc.valid ? "✓" : "✗",
+               lp.avg_ms, lp.valid ? "✓" : "✗");
     }
 }
 
@@ -182,7 +222,8 @@ int main(int argc, char *argv[]) {
 
     for (int s = 0; s < num_sizes; s++) {
         int n = sizes[s];
-        double *cost = malloc(n * n * sizeof(double));
+        double *cost = malloc((size_t)n * (size_t)n * sizeof(double));
+        if (!cost) return 1;
         generate_random(n, cost, 42);
 
         int warmup = (n <= 500) ? 3 : 1;
@@ -211,7 +252,8 @@ int main(int argc, char *argv[]) {
     printf("├──────────────────┼─────────────────────────────────────┼──────────┤\n");
 
     int n = 200;
-    double *cost = malloc(n * n * sizeof(double));
+    double *cost = malloc((size_t)n * (size_t)n * sizeof(double));
+    if (!cost) return 1;
 
     /* Random */
     generate_random(n, cost, 123);
@@ -239,18 +281,19 @@ int main(int argc, char *argv[]) {
 
         int large_sizes[] = {1000, 2000, 3000, 4000, 5000};
         for (int s = 0; s < 5; s++) {
-            int n = large_sizes[s];
-            double *cost = malloc(n * n * sizeof(double));
-            generate_random(n, cost, 42);
+            int ln = large_sizes[s];
+            double *lcost = malloc((size_t)ln * (size_t)ln * sizeof(double));
+            if (!lcost) return 1;
+            generate_random(ln, lcost, 42);
 
-            BenchResult r = bench_jvc(n, cost, 1, 3);
-            double ops = (double)n * n * n;  /* O(n³) operations */
-            double mops = ops / (r.avg_ms * 1000.0);  /* Million ops per second */
+            BenchResult lr = bench_jvc(ln, lcost, 1, 3);
+            double ops = (double)ln * ln * ln;  /* O(n^3) operations */
+            double mops = (lr.avg_ms > 0.0) ? (ops / (lr.avg_ms * 1000.0)) : 0.0;
 
             printf("│ %6d │ %7.2f %8.2f %8.2f   %s   │ %10.1f   │\n",
-                   n, r.min_ms, r.avg_ms, r.max_ms, r.valid ? "✓" : "✗", mops);
+                   ln, lr.min_ms, lr.avg_ms, lr.max_ms, lr.valid ? "✓" : "✗", mops);
 
-            free(cost);
+            free(lcost);
         }
 
         printf("└────────┴─────────────────────────────────────┴──────────────┘\n");

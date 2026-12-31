@@ -20,13 +20,9 @@
 #include <math.h>
 #include <dirent.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <errno.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#else
-#include <sys/time.h>
+#ifndef _WIN32
 #include <sys/resource.h>
 #endif
 
@@ -230,16 +226,7 @@ typedef struct {
 
 static double get_time_ms(void)
 {
-#ifdef _WIN32
-    LARGE_INTEGER freq, count;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&count);
-    return (double)count.QuadPart * 1000.0 / (double)freq.QuadPart;
-#else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
-#endif
+    return (double)sh_monotonic_ns() * 1e-6;
 }
 
 /* ============================================================================
@@ -696,6 +683,23 @@ static void validate_consistency(VLGraph *graph, VLLandmarks *landmarks,
         }
     }
 
+    /* Also compare ALT (A* with landmarks) when landmarks were built */
+    if (landmarks != NULL && v->algorithms_tested < MAX_ALGORITHMS) {
+        VLRoute r;
+        double start = get_time_ms();
+        VLStatus status = vl_route_astar_landmarks(graph, landmarks, source, target, &opts, &r);
+        double elapsed = get_time_ms() - start;
+
+        if (status == VL_OK) {
+            v->algorithms[v->algorithms_tested] = VL_ALGORITHM_ASTAR;
+            v->distances[v->algorithms_tested] = r.distance_m;
+            v->times_ms[v->algorithms_tested] = elapsed;
+            v->nodes_explored[v->algorithms_tested] = r.nodes_explored;
+            v->algorithms_tested++;
+            vl_free_route(&r);
+        }
+    }
+
     /* Check all distances are consistent */
     if (v->algorithms_tested > 1) {
         double first_dist = v->distances[0];
@@ -860,20 +864,25 @@ static void run_single_route(VLGraph *graph, VLLandmarks *landmarks,
     /* Warmup */
     for (int i = 0; i < opts->warmup; i++) {
         VLRoute r;
-        VLStatus s = vl_route(graph, source, target, &ropts, &r);
+        VLStatus s = landmarks != NULL
+            ? vl_route_astar_landmarks(graph, landmarks, source, target, &ropts, &r)
+            : vl_route(graph, source, target, &ropts, &r);
         if (s == VL_OK) vl_free_route(&r);
     }
 
     /* Timed run(s) */
-    double total_time = 0;
+    int iterations = opts->iterations > 0 ? opts->iterations : 1;
+    double total_time = 0.0;
     uint32_t total_nodes = 0;
     VLRoute final_route;
     memset(&final_route, 0, sizeof(final_route));
 
-    for (int i = 0; i < opts->iterations; i++) {
+    for (int i = 0; i < iterations; i++) {
         VLRoute r;
         double start = get_time_ms();
-        VLStatus status = vl_route(graph, source, target, &ropts, &r);
+        VLStatus status = landmarks != NULL
+            ? vl_route_astar_landmarks(graph, landmarks, source, target, &ropts, &r)
+            : vl_route(graph, source, target, &ropts, &r);
         double elapsed = get_time_ms() - start;
 
         if (status != VL_OK) {
@@ -886,7 +895,7 @@ static void run_single_route(VLGraph *graph, VLLandmarks *landmarks,
         total_time += elapsed;
         total_nodes += r.nodes_explored;
 
-        if (i == opts->iterations - 1) {
+        if (i == iterations - 1) {
             final_route = r;  /* Keep last route */
         } else {
             vl_free_route(&r);
@@ -897,11 +906,11 @@ static void run_single_route(VLGraph *graph, VLLandmarks *landmarks,
     result->result_distance_m = final_route.distance_m;
     result->result_duration_s = final_route.duration_s;
     result->result_waypoints = final_route.num_nodes;
-    result->algorithm_used = route->algorithm;
+    result->algorithm_used = landmarks != NULL ? VL_ALGORITHM_ASTAR : route->algorithm;
 
     /* Performance metrics */
-    result->performance.query_time_ms = total_time / opts->iterations;
-    result->performance.nodes_explored = total_nodes / opts->iterations;
+    result->performance.query_time_ms = total_time / (double)iterations;
+    result->performance.nodes_explored = total_nodes / (uint32_t)iterations;
 
     double distance_km = final_route.distance_m / 1000.0;
     if (distance_km > 0) {
@@ -996,6 +1005,7 @@ static const char *weight_name(VLWeightType w)
 
 static void output_result_json(BenchResult *result, VLGraph *graph, FILE *out)
 {
+    (void)graph;
     fprintf(out, "  {\n");
     fprintf(out, "    \"route\": {\n");
     fprintf(out, "      \"name\": \"%s\",\n", result->route.name);

@@ -7,27 +7,39 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <math.h>
-#include <time.h>
 #include "netflow.h"
 #include "ralph_test_mod_api.h"
+#include "sh_pal.h"
 
 /* ============================================================================
  * Timing utilities
  * ============================================================================ */
 
 typedef struct {
-    clock_t start;
+    uint64_t start_ns;
     double elapsed_ms;
 } Timer;
 
 static void timer_start(Timer *t) {
-    t->start = clock();
+    t->start_ns = sh_monotonic_ns();
 }
 
 static void timer_stop(Timer *t) {
-    t->elapsed_ms = (double)(clock() - t->start) / CLOCKS_PER_SEC * 1000.0;
+    t->elapsed_ms = (double)(sh_monotonic_ns() - t->start_ns) * 1e-6;
+}
+
+/* ============================================================================
+ * Portable deterministic PRNG (SplitMix64)
+ * ============================================================================ */
+
+static uint64_t splitmix64_next(uint64_t *state) {
+    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
 }
 
 /* ============================================================================
@@ -58,7 +70,7 @@ static void free_problem(NetworkProblem *p) {
 }
 
 static NetworkProblem generate_transportation(int num_sources, int num_sinks, int seed) {
-    srand(seed);
+    uint64_t rng = (uint64_t)(unsigned int)seed;
 
     int num_nodes = num_sources + num_sinks;
     int num_arcs = num_sources * num_sinks;
@@ -78,16 +90,16 @@ static NetworkProblem generate_transportation(int num_sources, int num_sinks, in
         for (int j = 0; j < num_sinks; j++) {
             p.tail[arc] = i;
             p.head[arc] = num_sources + j;
-            p.cost[arc] = (rand() % 10000) / 100.0;  /* 0 to 99.99 */
+            p.cost[arc] = (double)(splitmix64_next(&rng) % 10000ULL) / 100.0;  /* 0 to 99.99 */
             p.capacity[arc] = RALPH_NETFLOW_INFINITY;
             arc++;
         }
     }
 
     /* Balanced supply/demand */
-    double total_supply = (rand() % 1000 + 100) * num_sources;
+    double total_supply = (double)(splitmix64_next(&rng) % 1000ULL + 100ULL) * num_sources;
     for (int i = 0; i < num_sources; i++) {
-        p.supply[i] = total_supply / num_sources + (rand() % 100 - 50);
+        p.supply[i] = total_supply / num_sources + ((double)(splitmix64_next(&rng) % 100ULL) - 50.0);
     }
 
     /* Adjust last source to ensure exact balance */
@@ -114,7 +126,7 @@ static NetworkProblem generate_transportation(int num_sources, int num_sinks, in
  * Generate a sparse network (not bipartite).
  */
 static NetworkProblem generate_sparse_network(int num_nodes, double density, int seed) {
-    srand(seed);
+    uint64_t rng = (uint64_t)(unsigned int)seed;
 
     /* Count arcs */
     int max_arcs = num_nodes * (num_nodes - 1);
@@ -131,18 +143,18 @@ static NetworkProblem generate_sparse_network(int num_nodes, double density, int
     for (int i = 0; i < num_nodes - 1; i++) {
         tail[num_arcs] = i;
         head[num_arcs] = i + 1;
-        cost[num_arcs] = (rand() % 10000) / 100.0;
+        cost[num_arcs] = (double)(splitmix64_next(&rng) % 10000ULL) / 100.0;
         num_arcs++;
     }
 
     /* Add random arcs up to target */
     while (num_arcs < target_arcs) {
-        int i = rand() % num_nodes;
-        int j = rand() % num_nodes;
+        int i = (int)(splitmix64_next(&rng) % (uint64_t)num_nodes);
+        int j = (int)(splitmix64_next(&rng) % (uint64_t)num_nodes);
         if (i != j) {
             tail[num_arcs] = i;
             head[num_arcs] = j;
-            cost[num_arcs] = (rand() % 10000) / 100.0;
+            cost[num_arcs] = (double)(splitmix64_next(&rng) % 10000ULL) / 100.0;
             num_arcs++;
         }
     }
@@ -161,7 +173,7 @@ static NetworkProblem generate_sparse_network(int num_nodes, double density, int
     }
 
     /* Source at node 0, sink at last node */
-    double flow_amount = rand() % 1000 + 100;
+    double flow_amount = (double)(splitmix64_next(&rng) % 1000ULL + 100ULL);
     p.supply[0] = flow_amount;
     p.supply[num_nodes - 1] = -flow_amount;
 
@@ -172,7 +184,7 @@ static NetworkProblem generate_sparse_network(int num_nodes, double density, int
  * Generate a grid network (for shortest path style problems).
  */
 static NetworkProblem generate_grid(int width, int height, int seed) {
-    srand(seed);
+    uint64_t rng = (uint64_t)(unsigned int)seed;
 
     int num_nodes = width * height;
     /* Horizontal + vertical arcs (both directions) */
@@ -196,13 +208,13 @@ static NetworkProblem generate_grid(int width, int height, int seed) {
             /* Forward */
             p.tail[arc] = node;
             p.head[arc] = node + 1;
-            p.cost[arc] = (rand() % 100) / 10.0 + 1.0;
+            p.cost[arc] = (double)(splitmix64_next(&rng) % 100ULL) / 10.0 + 1.0;
             p.capacity[arc] = RALPH_NETFLOW_INFINITY;
             arc++;
             /* Backward */
             p.tail[arc] = node + 1;
             p.head[arc] = node;
-            p.cost[arc] = (rand() % 100) / 10.0 + 1.0;
+            p.cost[arc] = (double)(splitmix64_next(&rng) % 100ULL) / 10.0 + 1.0;
             p.capacity[arc] = RALPH_NETFLOW_INFINITY;
             arc++;
         }
@@ -215,20 +227,20 @@ static NetworkProblem generate_grid(int width, int height, int seed) {
             /* Forward */
             p.tail[arc] = node;
             p.head[arc] = node + width;
-            p.cost[arc] = (rand() % 100) / 10.0 + 1.0;
+            p.cost[arc] = (double)(splitmix64_next(&rng) % 100ULL) / 10.0 + 1.0;
             p.capacity[arc] = RALPH_NETFLOW_INFINITY;
             arc++;
             /* Backward */
             p.tail[arc] = node + width;
             p.head[arc] = node;
-            p.cost[arc] = (rand() % 100) / 10.0 + 1.0;
+            p.cost[arc] = (double)(splitmix64_next(&rng) % 100ULL) / 10.0 + 1.0;
             p.capacity[arc] = RALPH_NETFLOW_INFINITY;
             arc++;
         }
     }
 
     /* Source at top-left, sink at bottom-right */
-    double flow_amount = rand() % 100 + 10;
+    double flow_amount = (double)(splitmix64_next(&rng) % 100ULL + 10ULL);
     p.supply[0] = flow_amount;
     p.supply[num_nodes - 1] = -flow_amount;
 
@@ -441,48 +453,66 @@ static void bench_warm_start(void) {
         RalphNetflowOptions opts = RALPH_NETFLOW_OPTIONS_DEFAULT;
         opts.save_warm_start = 1;
 
-        Timer timer;
-        double cold_total = 0, warm_total = 0;
-        double cold_obj = 0, warm_obj = 0;
+        double *base_cost = malloc((size_t)np.num_arcs * sizeof(double));
+        double *cold_objs = calloc((size_t)num_resolves, sizeof(double));
+        if (!base_cost || !cold_objs) {
+            free(base_cost);
+            free(cold_objs);
+            free(flow);
+            ralph_netflow_workspace_free(ws);
+            free_problem(&np);
+            return;
+        }
+        memcpy(base_cost, np.cost, (size_t)np.num_arcs * sizeof(double));
 
-        /* Cold start benchmark */
+        Timer timer;
+        double cold_total = 0.0, warm_total = 0.0;
+        int all_match = 1;
+        const uint64_t perturb_seed = 0x5741524d00000000ULL ^ (uint64_t)s;
+
+        /* Cold start benchmark: identical perturbation sequence starting from base_cost */
+        uint64_t rng = perturb_seed;
         for (int r = 0; r < num_resolves; r++) {
-            /* Perturb costs slightly */
             for (int a = 0; a < np.num_arcs; a++) {
-                np.cost[a] += (rand() % 100 - 50) / 100.0;
+                np.cost[a] += ((double)(splitmix64_next(&rng) % 100ULL) - 50.0) / 100.0;
             }
 
             opts.warm_start = 0;
+            opts.save_warm_start = 0;
             timer_start(&timer);
             ralph_netflow_solve(&prob, &opts, &result, NULL);
             timer_stop(&timer);
             cold_total += timer.elapsed_ms;
-            cold_obj = result.objective;
+            cold_objs[r] = result.objective;
         }
 
-        /* Reset costs */
-        srand(42);
-        for (int a = 0; a < np.num_arcs; a++) {
-            np.cost[a] = (rand() % 10000) / 100.0;
-        }
+        /* Restore exact base costs and prime warm-start workspace on base problem */
+        memcpy(np.cost, base_cost, (size_t)np.num_arcs * sizeof(double));
         ralph_netflow_warm_start_clear(ws);
+        opts.warm_start = 0;
+        opts.save_warm_start = 1;
+        ralph_netflow_solve(&prob, &opts, &result, ws);
 
-        /* Warm start benchmark */
+        /* Warm start benchmark: replay the EXACT SAME perturbation sequence */
+        rng = perturb_seed;
         for (int r = 0; r < num_resolves; r++) {
             for (int a = 0; a < np.num_arcs; a++) {
-                np.cost[a] += (rand() % 100 - 50) / 100.0;
+                np.cost[a] += ((double)(splitmix64_next(&rng) % 100ULL) - 50.0) / 100.0;
             }
 
             opts.warm_start = 1;
+            opts.save_warm_start = 1;
             timer_start(&timer);
             ralph_netflow_solve(&prob, &opts, &result, ws);
             timer_stop(&timer);
             warm_total += timer.elapsed_ms;
-            warm_obj = result.objective;
+            if (fabs(cold_objs[r] - result.objective) >= 1.0) {
+                all_match = 0;
+            }
         }
 
-        double speedup = cold_total / warm_total;
-        const char *status = (fabs(cold_obj - warm_obj) < 1.0) ? "OK" : "DIFF";
+        double speedup = (warm_total > 0.0) ? (cold_total / warm_total) : 0.0;
+        const char *status = all_match ? "OK" : "DIFF";
 
         char name[32];
         snprintf(name, sizeof(name), "%dx%d", ns, nd);
@@ -490,6 +520,8 @@ static void bench_warm_start(void) {
         printf("  %-10s %10.3f %10.3f %10.2fx %10s\n",
                name, cold_total / num_resolves, warm_total / num_resolves, speedup, status);
 
+        free(base_cost);
+        free(cold_objs);
         free(flow);
         ralph_netflow_workspace_free(ws);
         free_problem(&np);
@@ -579,7 +611,7 @@ static void bench_cost_scaling(void) {
             scale_obj = result.objective;
         }
 
-        double speedup = no_scale_total / scale_total;
+        double speedup = (scale_total > 0.0) ? (no_scale_total / scale_total) : 0.0;
         const char *status = (fabs(no_scale_obj - scale_obj) < 0.01) ? "OK" : "DIFF";
 
         char name[32];
@@ -830,7 +862,7 @@ static void bench_vs_lp(void) {
             ralph_test_free(model);
         }
 
-        double speedup = lp_total / netsim_total;
+        double speedup = (netsim_total > 0.0) ? (lp_total / netsim_total) : 0.0;
         const char *status = (fabs(netsim_obj - lp_obj) < 1.0) ? "OK" : "DIFF";
 
         char name[32];
