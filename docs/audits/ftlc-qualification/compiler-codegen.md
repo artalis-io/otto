@@ -24,18 +24,25 @@ On Linux x86-64, GCC 14.2.0 (`14.10s` `bench_solomon`, `46.79s` `test_surge`, `2
 | `gcc14_O3_mcpu_m1` / `generic` | 23.739s / 24.050s | 1,236.7 KB | `1023.54` (Yes) | Not ARM64 CPU tuning |
 | **`gcc14_O3_sdk26_2`** (`-Wl,-platform_version,macos,26.0,26.2`) | **13.839s** | **1,236.7 KB** | `1023.54` (Yes) | **COMPLETELY ELIMINATED — GCC 14 BEATS CLANG!** |
 
-### Step 3 — Causal Proof (`otool -l` + C101 Peak RSS Verification)
-Inspecting Mach-O load commands (`otool -l`) revealed:
-- **Clang 22.1.8:** `LC_BUILD_VERSION`: `minos 26.0`, **`sdk 26.2`**
-- **Homebrew GCC 14.2.0 (default):** `LC_BUILD_VERSION`: `minos 16.0`, **`sdk n/a`** (omits `-sdk_version` when invoking Apple `ld`)
+### Step 3 — Causal Proof: 2×2 `minos` vs `sdk` Isolation & Direct Mach VM Allocator Verification
 
-Verifying single-instance `C101` (2,000 iters) with identical GCC 14 object code (`macos_rootcause_c101.json`):
-- `gcc14_O3_default` (`sdk n/a`): **`real = 2.88s`, `rss = 41,872 KiB` (`40.89 MiB`)**
-- `gcc14_O3_sdk26_2` (`sdk 26.2`): **`real = 1.43s`, `rss = 13,856 KiB` (`13.53 MiB`)** (**2.01× faster, 3.02× lower RSS!**)
-- `clang_O3_ref` (`sdk 26.2`): **`real = 1.40s`, `rss = 19,408 KiB` (`18.95 MiB`)**
+Inspecting `gcc-14 -v` and `otool -l` revealed that Homebrew GCC 14 hardcodes `0.0` as the SDK version in its `collect2` linker spec (`-platform_version macos 16.0.0 0.0`), emitting `LC_BUILD_VERSION minos 16.0, sdk n/a` (whereas Clang 22 emits `minos 26.0, sdk 26.2`).
 
-**Root Cause:** Attribution is **100% runtime library / linker-metadata behavior** (zero GCC codegen defect, zero Surge UB). On macOS 15+/26, Apple's `libmalloc` gates its modern `xzone` allocator on a valid `LC_BUILD_VERSION` SDK version; Homebrew GCC 14's `sdk n/a` silently downgrades binaries to the legacy slow malloc path, doubling wall time and inflating RSS by 2.6× on allocation-heavy workloads like Surge.
-**Narrowly scoped candidate (not applied in this campaign):** Passing `-Wl,-platform_version,macos,$(MACOS_VER),$(SDK_VER)` when linking with Homebrew GCC on macOS completely resolves the regression.
+To separate deployment target (`minos`) from SDK version (`sdk`) independently — without changing any compiled object code — identical GCC 14 `.o` files were relinked across a 2×2 + threshold sweep (`macos_minos_sdk_isolation.json`, `macos_allocator_vmtags.json`) and inspected directly using `<malloc/malloc.h>` (`malloc_get_all_zones()`) and Mach kernel VM region tags (`mach_vm_region_recurse()` `user_tag`):
+
+| Relinked Configuration (Identical GCC 14 `.o`) | `minos` | `sdk` | C101 Wall | C101 Peak RSS | Live Zones (`malloc_get_all_zones`) | Mach VM Allocator Tags (`32B / 512B / 8K / 64K`) |
+|---|---|---|---:|---:|---|---|
+| `default_gcc14` | `16.0` | `n/a` | 3.28s | 46.56 MiB | `DefaultMallocZone`, `MallocHelperZone` | `NANO(11) / TINY(7) / SMALL(2) / MEDIUM(12)` *(512 MB nano + 128 MB medium)* |
+| `minos16_sdk0` | `16.0` | `n/a` | 3.00s | 46.48 MiB | `DefaultMallocZone`, `MallocHelperZone` | Legacy magazine + nano |
+| **`minos26_sdk0`** (`minos` raised alone) | **`26.0`** | **`n/a`** | **3.12s** | **50.09 MiB** | `DefaultMallocZone`, `MallocHelperZone` | `NANO(11) / TINY(7) / SMALL(2) / MEDIUM(12)` — **raising `minos` alone has ZERO effect!** |
+| `minos14_sdk13` | `14.0` | `13.0` | **1.42s** | **19.02 MiB** | `DefaultMallocZone`, `MallocHelperZone` | `TINY(7) / TINY(7) / TINY(7) / SMALL(2)` *(unified xzone, 0 MB nano, no medium)* |
+| `minos14_sdk14` (`sdk` set alone) | `14.0` | `14.0` | **1.45s** | **18.89 MiB** | `DefaultMallocZone` (1 zone) | `TINY(7) / TINY(7) / TINY(7) / SMALL(2)` *(unified xzone)* |
+| `minos16_sdk26_2` (no `ld` warnings) | `16.0` | `26.2` | **1.45s** | **18.94 MiB** | `DefaultMallocZone` (1 zone) | `TINY(7) / TINY(7) / TINY(7) / SMALL(2)` *(matches Clang 22 identically)* |
+| `minos26_sdk26_2` | `26.0` | `26.2` | **1.43s** | **19.00 MiB** | `DefaultMallocZone` (1 zone) | `TINY(7) / TINY(7) / TINY(7) / SMALL(2)` |
+| `clang22_default` (reference) | `26.0` | `26.2` | **1.40s** | **18.95 MiB** | `DefaultMallocZone` (1 zone) | `TINY(7) / TINY(7) / TINY(7) / SMALL(2)` |
+
+**Root Cause (Directly Verified):** Attribution is **100% Mach-O `sdk_version` linker metadata gating `libmalloc` allocator selection** (zero GCC codegen defect, zero Surge UB, zero `minos` sensitivity). Because Homebrew GCC passes `0.0` (`sdk n/a`), macOS `libmalloc` falls back to its legacy magazine+nano allocator (`MALLOC_NANO` 512 MB + `MALLOC_MEDIUM` 128 MB + `MallocHelperZone`), doubling wall time and inflating RSS by 2.5–3× on allocation-heavy workloads like Surge. Any non-zero `sdk` (`>= 13.0`) switches directly to the unified `xzone` allocator (`32B/512B/8K -> tag7`, `64K -> tag2`, `0 MB MALLOC_NANO`, zero `MALLOC_MEDIUM`), matching Clang 22.
+**Dynamic Fix (Separate PR, Zero Hardcoded Versions):** On `Darwin` with GNU GCC only, query `xcrun --show-sdk-version` for `<SDK>` and match GCC's own deployment target (`MACOSX_DEPLOYMENT_TARGET` or `__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__`) for `<MINOS>`, passing `-Wl,-platform_version,macos,<MINOS>,<SDK>` with zero linker warnings and no hardcoded OS/SDK versions.
 
 ---
 

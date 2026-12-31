@@ -6,7 +6,7 @@ Self-contained deterministic C differential harnesses (`qual_differential.py`, p
 
 | Domain | Instances | Seeds / Corpus | Independent Checks Verified |
 |---|---:|---|---|
-| **Ralph LP** (`lp_1000`) | 1,000 | Seed `0x20261231`; 10 problem classes (sparse, dense 85%, nonzero lower bounds, equality-heavy, forced-infeasible, degenerate at lb, `>=` constraints, ill-conditioned `1e-3..1e4`, unbounded) | Termination status, objective value (`%.12e`), simplex iteration count, independently computed primal constraint residual (`max_pviol`), variable bound violation (`max_bviol`), `|c^T x - obj|` |
+| **Ralph LP** (`lp_1000`) | 1,000 | Seed `0x20261231`; 10 problem classes (sparse, dense 85%, nonzero lower bounds, equality-heavy, forced-infeasible, degenerate at lb, `>=` constraints, ill-conditioned `1e-3..1e4`, unbounded) | Termination status, objective value (`%.12e`), simplex iteration count, independently computed primal constraint residual (`max_pviol`), variable bound violation (`max_bviol`), `abs(c^T x - obj)` |
 | **Ralph LAP** (`lap_1000`) | 1,000 | Seed `0x20261232`; 5 classes (square, rectangular `m≠n`, forbidden `(0,0)`, prioritized rows `1..10`, min & max, negative & positive costs) | Status, optimal cost (`%.12e`), `ralph_lap_verify` / independent permutation + forbidden-edge + cost-sum validation |
 | **Velo Routing** (`velo_1000`) | 1,000 (×3 algos = 3,000 solves) | Seed `0x20261233`; 35×35 random-weight grid, 1,000 random `(s,t)` pairs | Dijkstra, Bidirectional Dijkstra, and A* cross-algorithm exact distance agreement, status, and explored node count |
 | **Surge VRP** (`surge_100`) | 100 | 10 Solomon instances (`C101/102, C201/202, R101/102, R201/202, RC101, RC201`) × 10 seeds (`42 + 1000k`), 200 fixed ALNS iterations | Status, vehicle count, total distance (`%.6f`), `unassigned == 0`, independent `sg_route_solution_validate()` |
@@ -19,7 +19,7 @@ Self-contained deterministic C differential harnesses (`qual_differential.py`, p
 
 ### 2.1 Ralph LP (`lp_1000`)
 
-| Host & Compiler | Status Eq | Obj Bitwise Eq | Iter Eq | Feasibility Violations | `max_pviol` | `max_bviol` | `max |c^Tx - obj|` | Wall Time |
+| Host & Compiler | Status Eq | Obj Bitwise Eq | Iter Eq | Feasibility Violations | `max_pviol` | `max_bviol` | `max abs(c^Tx - obj)` | Wall Time |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | macOS `ftlc_O3` | 1000/1000 | 1000/1000 | 1000/1000 | 0 | `9.592e-14` | `0.0` | `1.455e-11` | 0.423s |
 | macOS `clang_O3` | 1000/1000 | 1000/1000 | 1000/1000 | 0 | `9.592e-14` | `0.0` | `1.455e-11` | 0.387s |
