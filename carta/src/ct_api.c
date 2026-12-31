@@ -384,6 +384,7 @@ char *ct_api_generate_vector_tilejson(CTAPIContext *ctx,
 }
 
 char *ct_api_generate_health(CTAPIContext *ctx, size_t *out_len) {
+    (void)ctx;  /* May use ctx for more detailed health in future */
     if (!out_len) return NULL;
     *out_len = 0;
 
@@ -404,8 +405,6 @@ char *ct_api_generate_health(CTAPIContext *ctx, size_t *out_len) {
     }
     *out_len = (size_t)len;
     return buffer;
-
-    (void)ctx;  /* May use ctx for more detailed health in future */
 }
 
 char *ct_api_generate_stats(CTAPIContext *ctx, size_t *out_len) {
