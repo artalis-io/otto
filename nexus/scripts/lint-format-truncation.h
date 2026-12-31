@@ -16,6 +16,7 @@
  *   cd nexus
  *   for f in src/*.c tools/*.c tests/test_*.c; do
  *       gcc -Wall -Wextra -Wrestrict -O3 -std=c11 -D_GNU_SOURCE \
+ *           -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
  *           -include scripts/lint-format-truncation.h \
  *           -Iinclude -Itests -I../shared/include \
  *           -isystem ../vendor/miniz -isystem ../vendor/tre \

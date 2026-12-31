@@ -20,7 +20,7 @@ CFLAGS += -s INITIAL_MEMORY=67108864
 # at all, so anything the native build would have flagged went unseen on the
 # path that actually ships in the browser.
 include ../../mk/toolchain.mk
-CFLAGS += $(CC_WARN)
+CFLAGS += $(CC_WARN) $(MINIZ_DEFS)
 
 # Include paths
 # Vendored headers come in as system headers, the same way the native
@@ -105,7 +105,6 @@ $(OUTPUT_JS): $(ALL_SRC)
 	@mkdir -p $(OUTPUT_DIR)
 	$(CC) $(CFLAGS) $(INCLUDES) \
 		-s EXPORT_NAME='Carta' \
-		-DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
 		-s EXPORTED_FUNCTIONS='[$(EXPORTS)]' \
 		$(ALL_SRC) \
 		-o $(OUTPUT_JS)
@@ -171,7 +170,6 @@ $(API_OUTPUT_JS): $(API_ALL_SRC) src/monaco_pbf.h
 	$(CC) $(CFLAGS) $(INCLUDES) -Isrc \
 		-s EXPORT_NAME='CartaAPIDemo' \
 		-s SINGLE_FILE=1 \
-		-DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
 		-s EXPORTED_FUNCTIONS='[$(API_EXPORTS)]' \
 		$(API_ALL_SRC) \
 		-o $(API_OUTPUT_JS)

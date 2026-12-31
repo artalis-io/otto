@@ -13,7 +13,7 @@ include ../mk/toolchain.mk
 # Nexus is the only library that builds with -Werror, so CC_WERROR is the
 # toolchain's way of saying "this module's warning bar", not a global one.
 CFLAGS = $(strip $(CC_WARN) $(CC_WERROR) $(CC_OPT) $(CC_STD) $(CC_DEFS) \
-                 $(CC_PORT_DEFS) $(CC_HARDEN))
+                 $(CC_PORT_DEFS) $(MINIZ_DEFS) $(CC_HARDEN))
 LDFLAGS = $(strip $(LD_MATH) $(LD_PLATFORM) $(LD_PIE) $(LD_RELRO) $(LD_STACK))
 
 # miniz and TRE come in as system headers: they are upstream code held to
@@ -22,20 +22,43 @@ INCLUDES = -Iinclude -I../shared/include $(CC_SYSINC)../vendor/miniz \
            $(CC_SYSINC)../vendor/tre
 
 # Debug build (with sanitizers)
-DEBUG_CFLAGS = -Wall -Wextra -Werror -g -O0 -std=c11 -D_GNU_SOURCE -DDEBUG \
-               -fsanitize=address,undefined -fno-omit-frame-pointer
-DEBUG_LDFLAGS = -fsanitize=address,undefined
+DEBUG_CFLAGS = $(strip $(CC_WARN) $(CC_WERROR) $(CC_DEBUG_OPT) $(CC_STD) $(CC_DEFS) \
+                       $(CC_PORT_DEFS) $(MINIZ_DEFS) -DDEBUG $(CC_SANITIZE))
+DEBUG_LDFLAGS = $(LD_SANITIZE)
+
+# Vendor code: no -Werror (upstream warnings are not our problem)
+VENDOR_CFLAGS = $(strip $(CC_WARN) $(CC_OPT) $(CC_STD) $(CC_DEFS) \
+                        $(CC_PORT_DEFS) $(MINIZ_DEFS) $(CC_PIE))
+DEBUG_VENDOR_CFLAGS = $(strip $(CC_WARN) $(CC_DEBUG_OPT) $(CC_STD) $(CC_DEFS) \
+                              $(CC_PORT_DEFS) $(MINIZ_DEFS) -DDEBUG $(CC_SANITIZE))
 
 SRCS = src/nx_xlsx.c src/nx_pdf.c src/nx_csv.c src/nx_xform.c src/nx_slug.c src/nx_merge.c src/nx_ingest.c src/nx_compute.c src/nx_validate.c src/nx_verify.c src/nx_discover.c src/nx_emit.c src/nx_issue.c src/nx_diff.c
 OBJS = $(SRCS:.c=.o)
 
 LIB_FILE = libnexus.a
 
+SHARED_LIB = ../shared/libshared.a
+PDF2STRUC_LIB = ../shared/libsh_pdf2struc.a
+VENDOR_DIR = ../vendor/miniz
+TRE_DIR = ../vendor/tre
+
+# Vendor miniz objects (ZIP support for XLSX)
+MINIZ_ZIP_SRC = $(VENDOR_DIR)/miniz_zip.c
+MINIZ_ZIP_OBJ = $(MINIZ_ZIP_SRC:.c=.o)
+
+# Vendored POSIX regex. Windows has no <regex.h>, but that is not the only
+# reason this is here: validation rules and transform patterns come from
+# customer config, and the same rule must mean the same thing on every host.
+# See vendor/tre/CLAUDE.md.
+TRE_SRCS = $(TRE_DIR)/regcomp.c $(TRE_DIR)/regexec.c \
+           $(TRE_DIR)/tre-mem.c $(TRE_DIR)/regerror.c
+TRE_OBJS = $(TRE_SRCS:.c=.o)
+
 # Discard objects built with different flags -- a sanitizer or debug
-# build must not be left behind for a release build to reuse. See
-# mk/flagstamp.mk for what that cost before it existed.
+# build must not be left behind for a release build to reuse, and any
+# MINIZ_DEFS change must invalidate vendored objects too. See mk/flagstamp.mk.
 DEBUG_GOALS = debug test-asan
-STAMP_ARTIFACTS = $(OBJS) $(LIB_FILE)
+STAMP_ARTIFACTS = $(OBJS) $(MINIZ_ZIP_OBJ) $(TRE_OBJS) $(LIB_FILE)
 STAMP_REQUIRE_DIRS = ../shared
 include ../mk/flagstamp.mk
 
@@ -57,23 +80,6 @@ NX_PDF_RUN_BIN = nx_pdf_run
 NX_XFORM_RUN_BIN = nx_xform_run
 NX_PIPELINE_BIN = nx_pipeline
 
-SHARED_LIB = ../shared/libshared.a
-PDF2STRUC_LIB = ../shared/libsh_pdf2struc.a
-VENDOR_DIR = ../vendor/miniz
-TRE_DIR = ../vendor/tre
-
-# Vendor miniz objects (ZIP support for XLSX)
-MINIZ_ZIP_SRC = $(VENDOR_DIR)/miniz_zip.c
-MINIZ_ZIP_OBJ = $(MINIZ_ZIP_SRC:.c=.o)
-
-# Vendored POSIX regex. Windows has no <regex.h>, but that is not the only
-# reason this is here: validation rules and transform patterns come from
-# customer config, and the same rule must mean the same thing on every host.
-# See vendor/tre/CLAUDE.md.
-TRE_SRCS = $(TRE_DIR)/regcomp.c $(TRE_DIR)/regexec.c \
-           $(TRE_DIR)/tre-mem.c $(TRE_DIR)/regerror.c
-TRE_OBJS = $(TRE_SRCS:.c=.o)
-
 LINK_LIBS = $(call link_lib,.,nexus) $(MINIZ_ZIP_OBJ) $(call link_lib,../shared,shared) $(LDFLAGS)
 LINK_LIBS_PDF = $(call link_lib,.,nexus) $(MINIZ_ZIP_OBJ) $(call link_lib,../shared,sh_pdf2struc) $(call link_lib,../shared,shared) $(LDFLAGS)
 
@@ -83,6 +89,7 @@ LINK_LIBS_PDF = $(call link_lib,.,nexus) $(MINIZ_ZIP_OBJ) $(call link_lib,../sha
 # nexus had no sanitizer target, so all eleven of its suites ran
 # uninstrumented everywhere. `test` already reaches all of them.
 test-asan: CFLAGS = $(DEBUG_CFLAGS)
+test-asan: VENDOR_CFLAGS = $(DEBUG_VENDOR_CFLAGS)
 test-asan: LDFLAGS += $(DEBUG_LDFLAGS)
 test-asan: clean test
 
@@ -112,11 +119,13 @@ cppcheck:
 	  --suppress=duplicateAssignExpression \
 	  --suppress=legacyUninitvar \
 	  -i ../vendor \
+	  -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
 	  --error-exitcode=1 --inline-suppr --std=c11 $(INCLUDES) \
 	  $(SRCS)
 
 cppcheck-all:
 	cppcheck --enable=all --suppress=missingIncludeSystem --suppress=unusedFunction \
+	  -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
 	  --std=c11 $(INCLUDES) $(SRCS)
 .PHONY: all clean test lib debug tools fuzz fuzz-lib fuzz-xlsx fuzz-pdf fuzz-csv fuzz-smoke help test-asan cppcheck cppcheck-all
 
@@ -136,11 +145,8 @@ $(SHARED_LIB):
 	$(MAKE) -C ../shared lib
 
 # miniz_zip.o may already exist from shared build, but we need it linked
-# Vendor code: no -Werror (upstream warnings are not our problem)
-VENDOR_CFLAGS = $(strip $(CC_WARN) $(CC_OPT) $(CC_STD) $(CC_DEFS) \
-                        $(CC_PORT_DEFS) $(CC_PIE))
 $(MINIZ_ZIP_OBJ): $(MINIZ_ZIP_SRC)
-	$(CC) $(VENDOR_CFLAGS) $(CC_SYSINC)$(VENDOR_DIR) -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -c $< $(OBJ_OUT)$@
+	$(CC) $(VENDOR_CFLAGS) $(CC_SYSINC)$(VENDOR_DIR) -c $< $(OBJ_OUT)$@
 
 $(TRE_DIR)/%.o: $(TRE_DIR)/%.c
 	$(CC) $(VENDOR_CFLAGS) -I$(TRE_DIR) -c $< $(OBJ_OUT)$@
@@ -193,7 +199,7 @@ $(PDF2STRUC_LIB):
 $(NX_PIPELINE_BIN): tools/nx_pipeline.c $(LIB_FILE) $(PDF2STRUC_LIB) $(SHARED_LIB) $(MINIZ_ZIP_OBJ)
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(LINK_LIBS_PDF) $(EXE_OUT)$@
 
-test: $(TEST_REGEX_BIN) $(TEST_INGEST_BIN) $(TEST_XFORM_BIN) $(TEST_VALIDATE_BIN) $(TEST_DISCOVER_BIN) $(TEST_MERGE_BIN) $(TEST_EMIT_BIN) $(TEST_ISSUE_BIN) $(TEST_DIFF_BIN) $(TEST_PIPELINE_BIN) $(TEST_VERIFY_BIN)
+test: $(TEST_REGEX_BIN) $(TEST_INGEST_BIN) $(TEST_XFORM_BIN) $(TEST_VALIDATE_BIN) $(TEST_DISCOVER_BIN) $(TEST_MERGE_BIN) $(TEST_EMIT_BIN) $(TEST_ISSUE_BIN) $(TEST_DIFF_BIN) $(TEST_PIPELINE_BIN) $(TEST_VERIFY_BIN) $(NX_PIPELINE_BIN)
 	./$(TEST_REGEX_BIN)
 	./$(TEST_INGEST_BIN)
 	./$(TEST_XFORM_BIN)
@@ -205,8 +211,12 @@ test: $(TEST_REGEX_BIN) $(TEST_INGEST_BIN) $(TEST_XFORM_BIN) $(TEST_VALIDATE_BIN
 	./$(TEST_DIFF_BIN)
 	./$(TEST_PIPELINE_BIN)
 	./$(TEST_VERIFY_BIN)
-	$(MAKE) test-reconcile
-	$(MAKE) test-matrix
+	sh scripts/ci_reconcile_selftest.sh
+	@command -v python3 >/dev/null 2>&1 || { \
+		echo "nexus test-matrix needs python3 on PATH" >&2; exit 1; }
+	python3 scripts/matrix_selftest.py
+	python3 scripts/vrp_bundle_selftest.py
+	python3 scripts/surge_request_selftest.py
 
 # Reconciliation gate self-test: proves the schema-driven reconciler both
 # passes a correct schema and CATCHES one that silently truncates data, on
@@ -233,12 +243,13 @@ test-matrix:
 	python3 scripts/surge_request_selftest.py
 
 debug: CFLAGS = $(DEBUG_CFLAGS)
-debug: LDFLAGS = -lm $(DEBUG_LDFLAGS)
+debug: VENDOR_CFLAGS = $(DEBUG_VENDOR_CFLAGS)
+debug: LDFLAGS = $(strip $(LD_MATH) $(LD_PLATFORM) $(DEBUG_LDFLAGS))
 debug: clean all
 
 # Fuzzing build (requires clang with libFuzzer)
 FUZZ_CC = clang
-FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -g -O1 -std=c11 -D_GNU_SOURCE
+FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -g -O1 -std=c11 -D_GNU_SOURCE $(MINIZ_DEFS)
 # -ld_classic is a macOS linker flag, needed there for Homebrew LLVM. It was
 # set unconditionally, so on Linux -- the only platform where these fuzzers
 # can actually be built and run in CI -- GNU ld read it as "link the library
@@ -263,7 +274,7 @@ fuzz-lib:
 	# nexus half did not.
 	ar rcs $(FUZZ_LIB) $(notdir $(OBJS)) $(notdir $(TRE_OBJS))
 	$(MAKE) -C ../shared CC=$(FUZZ_CC) CFLAGS="$(FUZZ_CFLAGS)" clean lib
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -isystem $(VENDOR_DIR) -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -c $(MINIZ_ZIP_SRC) -o $(MINIZ_ZIP_OBJ)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -isystem $(VENDOR_DIR) -c $(MINIZ_ZIP_SRC) -o $(MINIZ_ZIP_OBJ)
 
 fuzz-xlsx: fuzz-lib
 	$(FUZZ_CC) $(FUZZ_CFLAGS) $(FUZZ_LDFLAGS) $(INCLUDES) tests/fuzz/fuzz_xlsx.c \
@@ -302,7 +313,7 @@ clean:
 	rm -f $(BUILD_STAMP)
 	rm -f $(OBJS) $(TRE_OBJS) $(LIB_FILE) $(FUZZ_LIB) fuzz_xlsx fuzz_pdf fuzz_csv $(MINIZ_ZIP_OBJ)
 	rm -f $(notdir $(OBJS)) $(notdir $(TRE_OBJS))
-	rm -f $(TEST_INGEST_BIN) $(TEST_XFORM_BIN) $(TEST_VALIDATE_BIN) $(TEST_DISCOVER_BIN) $(TEST_MERGE_BIN) $(TEST_EMIT_BIN) $(TEST_ISSUE_BIN) $(TEST_DIFF_BIN) $(TEST_PIPELINE_BIN) $(TEST_REGEX_BIN) $(NX_RUN_BIN) $(NX_PDF_RUN_BIN) $(NX_XFORM_RUN_BIN) $(NX_PIPELINE_BIN)
+	rm -f $(TEST_INGEST_BIN) $(TEST_XFORM_BIN) $(TEST_VALIDATE_BIN) $(TEST_DISCOVER_BIN) $(TEST_MERGE_BIN) $(TEST_EMIT_BIN) $(TEST_ISSUE_BIN) $(TEST_DIFF_BIN) $(TEST_PIPELINE_BIN) $(TEST_REGEX_BIN) $(TEST_VERIFY_BIN) $(NX_RUN_BIN) $(NX_PDF_RUN_BIN) $(NX_XFORM_RUN_BIN) $(NX_PIPELINE_BIN)
 
 help:
 	@echo "Nexus Build System"

@@ -9,9 +9,25 @@
 #include "sh_json.h"
 #include "sh_arena.h"
 #include "sh_hash_sha256.h"
+#include "sh_miniz.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Compile-time ABI checks: caller must agree with miniz_zip.o on MINIZ_DEFS. */
+_Static_assert(
+    _Generic((MZ_TIME_T *)0, mz_dummy_time_t *: 1, default: 0),
+    "test_ingest: MZ_TIME_T must be mz_dummy_time_t (MINIZ_NO_TIME)");
+_Static_assert(
+    _Generic(((mz_zip_archive_file_stat *)0)->m_padding,
+             mz_dummy_time_t: 1,
+             default: 0),
+    "test_ingest: mz_zip_archive_file_stat must carry m_padding");
+_Static_assert(
+    _Generic(mz_zip_get_cfile((mz_zip_archive *)0),
+             void **: 1,
+             default: 0),
+    "test_ingest: mz_zip_get_cfile must return void ** (MINIZ_NO_STDIO)");
 
 /* Embedded minimal XLSX fixture */
 #include "fixtures/minimal_xlsx.h"
@@ -343,6 +359,126 @@ TEST(xlsx_warnings_empty)
 
     free(json);
     sh_arena_free(pa);
+    sh_arena_free(arena);
+}
+
+TEST(xlsx_miniz_abi_consistency)
+{
+    /* Runtime ABI proof that miniz_zip.o agrees with caller on MINIZ_NO_TIME
+     * and MINIZ_NO_STDIO. A compile-time check only proves the caller's own
+     * headers; this test crosses the object boundary into miniz_zip.o. */
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    ASSERT(mz_zip_reader_init_mem(&zip, MINIMAL_XLSX, MINIMAL_XLSX_LEN, 0));
+
+    /* MINIZ_NO_STDIO contract: memory archive has no cfile and returns void **. */
+    void **cfile = mz_zip_get_cfile(&zip);
+    ASSERT(cfile == NULL);
+    ASSERT_EQ(mz_zip_get_type(&zip), MZ_ZIP_TYPE_MEMORY);
+    ASSERT_EQ(mz_zip_get_mode(&zip), MZ_ZIP_MODE_READING);
+
+    mz_uint num_files = mz_zip_reader_get_num_files(&zip);
+    ASSERT(num_files > 0);
+
+    typedef struct {
+        unsigned char guard_pre[16];
+        mz_zip_archive_file_stat stat;
+        unsigned char guard_post[16];
+    } GuardedFileStat;
+
+    const unsigned char sentinels[2] = { 0xA5u, 0x5Au };
+    int saw_nonempty = 0;
+
+    for (mz_uint idx = 0; idx < num_files; idx++) {
+        for (size_t s = 0; s < 2; s++) {
+            unsigned char pat = sentinels[s];
+            GuardedFileStat g;
+            memset(&g, pat, sizeof(g));
+
+            ASSERT(mz_zip_reader_file_stat(&zip, idx, &g.stat));
+            ASSERT(g.stat.m_filename[0] != '\0');
+            if (g.stat.m_uncomp_size > 0) saw_nonempty = 1;
+
+            /* Guard bands detect any struct size/alignment mismatch. */
+            for (size_t i = 0; i < sizeof(g.guard_pre); i++) {
+                ASSERT_EQ(g.guard_pre[i], pat);
+                ASSERT_EQ(g.guard_post[i], pat);
+            }
+
+            /* With MINIZ_NO_TIME enabled in miniz_zip.o, mz_zip_reader_file_stat()
+             * leaves m_padding untouched. If miniz_zip.o was compiled without
+             * MINIZ_NO_TIME, it writes a DOS-converted time_t into this slot,
+             * clobbering at least one (in practice both) of 0xA5 and 0x5A. */
+            const unsigned char *pad = (const unsigned char *)&g.stat.m_padding;
+            for (size_t i = 0; i < sizeof(g.stat.m_padding); i++) {
+                ASSERT_EQ(pad[i], pat);
+            }
+        }
+    }
+
+    ASSERT(saw_nonempty);
+    ASSERT(mz_zip_reader_end(&zip));
+}
+
+TEST(xlsx_null_arena)
+{
+    char *json = NULL;
+    size_t json_len = 0;
+    NxXlsxStatus s = nx_xlsx_parse(MINIMAL_XLSX, MINIMAL_XLSX_LEN, NULL,
+                                    "minimal.xlsx", NULL, NULL, &json, &json_len);
+    ASSERT_EQ(s, NX_XLSX_ERR_ARENA);
+    ASSERT(json == NULL);
+}
+
+TEST(xlsx_truncated_zip)
+{
+    /* Valid PK local header prefix, but truncated before central directory. */
+    char *json = NULL;
+    size_t json_len = 0;
+    SHArena *arena = sh_arena_create(64 * 1024);
+    NxXlsxStatus s = nx_xlsx_parse(MINIMAL_XLSX, MINIMAL_XLSX_LEN / 2, NULL,
+                                    "truncated.xlsx", arena, NULL, &json, &json_len);
+    ASSERT_EQ(s, NX_XLSX_ERR_ZIP);
+    ASSERT(json == NULL);
+    sh_arena_free(arena);
+}
+
+TEST(xlsx_corrupted_eocd)
+{
+    /* Copy MINIMAL_XLSX and corrupt the trailing bytes (EOCD record). */
+    unsigned char *buf = (unsigned char *)malloc(MINIMAL_XLSX_LEN);
+    ASSERT(buf != NULL);
+    memcpy(buf, MINIMAL_XLSX, MINIMAL_XLSX_LEN);
+    for (size_t i = MINIMAL_XLSX_LEN - 22; i < MINIMAL_XLSX_LEN; i++) {
+        buf[i] ^= 0xFFu;
+    }
+
+    char *json = NULL;
+    size_t json_len = 0;
+    SHArena *arena = sh_arena_create(64 * 1024);
+    NxXlsxStatus s = nx_xlsx_parse(buf, MINIMAL_XLSX_LEN, NULL,
+                                    "corrupted.xlsx", arena, NULL, &json, &json_len);
+    ASSERT_EQ(s, NX_XLSX_ERR_ZIP);
+    ASSERT(json == NULL);
+
+    free(buf);
+    sh_arena_free(arena);
+}
+
+TEST(xlsx_empty_zip_no_sheets)
+{
+    /* Valid 22-byte empty ZIP archive (EOCD with 0 entries) has no worksheets. */
+    static const unsigned char empty_zip[22] = {
+        0x50, 0x4b, 0x05, 0x06,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    };
+    char *json = NULL;
+    size_t json_len = 0;
+    SHArena *arena = sh_arena_create(64 * 1024);
+    NxXlsxStatus s = nx_xlsx_parse(empty_zip, sizeof(empty_zip), NULL,
+                                    "empty.xlsx", arena, NULL, &json, &json_len);
+    ASSERT_EQ(s, NX_XLSX_ERR_NO_SHEETS);
+    ASSERT(json == NULL);
     sh_arena_free(arena);
 }
 
@@ -1456,6 +1592,11 @@ int main(void)
     RUN_TEST(xlsx_unicode_strings);
     RUN_TEST(xlsx_status_strings);
     RUN_TEST(xlsx_warnings_empty);
+    RUN_TEST(xlsx_miniz_abi_consistency);
+    RUN_TEST(xlsx_null_arena);
+    RUN_TEST(xlsx_truncated_zip);
+    RUN_TEST(xlsx_corrupted_eocd);
+    RUN_TEST(xlsx_empty_zip_no_sheets);
 
     printf("\n  PDF Table Reconstructor:\n");
     RUN_TEST(pdf_null_input);
