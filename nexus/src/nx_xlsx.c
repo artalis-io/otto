@@ -16,12 +16,26 @@
 #include "sh_xml.h"
 #include "sh_json.h"
 #include "sh_hash_sha256.h"
-#include "miniz.h"
-#include "miniz_zip.h"
+#include "sh_miniz.h"
 #include "sh_args.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+/* Verify compile-time ABI agreement with vendored miniz_zip.o (MINIZ_DEFS). */
+_Static_assert(
+    _Generic((MZ_TIME_T *)0, mz_dummy_time_t *: 1, default: 0),
+    "MZ_TIME_T must be mz_dummy_time_t (MINIZ_NO_TIME required)");
+_Static_assert(
+    _Generic(((mz_zip_archive_file_stat *)0)->m_padding,
+             mz_dummy_time_t: 1,
+             default: 0),
+    "mz_zip_archive_file_stat must carry m_padding of type mz_dummy_time_t");
+_Static_assert(
+    _Generic(mz_zip_get_cfile((mz_zip_archive *)0),
+             void **: 1,
+             default: 0),
+    "mz_zip_get_cfile must return void ** (MINIZ_NO_STDIO required)");
 
 /* ============================================================================
  * Internal Constants

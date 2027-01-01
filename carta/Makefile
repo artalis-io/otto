@@ -202,7 +202,7 @@ wasm:
 # Fuzzing build (requires clang with libFuzzer)
 FUZZ_BIN = fuzz_pbf
 FUZZ_CC = clang
-FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -g -O1 -std=c11 -D_GNU_SOURCE
+FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -g -O1 -std=c11 -D_GNU_SOURCE $(MINIZ_DEFS)
 FUZZ_SRCS = tests/fuzz/fuzz_pbf.c
 FUZZ_LIB = libcarta_fuzz.a
 
@@ -275,7 +275,7 @@ FUZZ_API_SRC = tests/fuzz/fuzz_carta_api.c
 fuzz-api: $(FUZZ_API_BIN)
 
 $(FUZZ_API_BIN): $(FUZZ_API_SRC) $(CORE_SRCS)
-	$(FUZZ_API_CC) -w -g -O1 -std=c11 -D_GNU_SOURCE $(CC_PORT_DEFS) -DMINIZ_NO_STDIO -DMINIZ_NO_TIME  \
+	$(FUZZ_API_CC) -w -g -O1 -std=c11 -D_GNU_SOURCE $(CC_PORT_DEFS) $(MINIZ_DEFS) \
 	  -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer \
 	  $(INCLUDES) -I../shared/tests/fuzz -I../vendor/miniz \
 	  $< $(CORE_SRCS) $(FUZZ_SHARED_SRCS) $(FUZZ_MINIZ_SRCS) \

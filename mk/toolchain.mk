@@ -139,6 +139,11 @@ CC_PORT_DEFS += /Dstrcasecmp=_stricmp /Dstrncasecmp=_strnicmp /Dstrtok_r=strtok_
 # underscore because they are not ISO C.
 CC_PORT_DEFS += /Dpopen=_popen /Dpclose=_pclose
 
+# Authoritative miniz feature-flag contract shared across all TUs and vendored
+# miniz objects (see shared/include/sh_miniz.h). Every TU that includes miniz
+# headers must agree on these macros so struct layouts and prototypes match.
+MINIZ_DEFS := /DMINIZ_NO_STDIO /DMINIZ_NO_TIME /DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+
 # /GS is MSVC's stack cookie (the -fstack-protector-strong analogue) and
 # /guard:cf its control-flow guard. There is no _FORTIFY_SOURCE equivalent and
 # ASLR (/DYNAMICBASE) is already the linker default, so -fPIE has no counterpart
@@ -276,6 +281,9 @@ CC_FP_KEEP_NONFINITE := -fno-finite-math-only
 CC_VECTORIZE         := -ftree-vectorize
 CC_DEFS   := -D_GNU_SOURCE
 CC_PORT_DEFS :=
+# Authoritative miniz feature-flag contract shared across all TUs and vendored
+# miniz objects (see shared/include/sh_miniz.h).
+MINIZ_DEFS := -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
 CC_PIE    := -fPIE
 CC_HARDEN := -fstack-protector-strong -D_FORTIFY_SOURCE=2 $(CC_PIE) -fno-common
 

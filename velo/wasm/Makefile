@@ -20,7 +20,7 @@ CFLAGS += -s INITIAL_MEMORY=33554432
 # at all, so anything the native build would have flagged went unseen on the
 # path that actually ships in the browser.
 include ../../mk/toolchain.mk
-CFLAGS += $(CC_WARN)
+CFLAGS += $(CC_WARN) $(MINIZ_DEFS)
 
 # Include paths
 # Vendored headers come in as system headers, the same way the native
@@ -73,7 +73,6 @@ check-emcc:
 $(OUTPUT_JS): $(ALL_SRC)
 	@mkdir -p $(OUTPUT_DIR)
 	$(CC) $(CFLAGS) $(INCLUDES) \
-		-DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
 		-s EXPORTED_FUNCTIONS='[$(EXPORTS)]' \
 		$(ALL_SRC) \
 		-o $(OUTPUT_JS)
@@ -161,7 +160,6 @@ $(API_OUTPUT_JS): $(API_ALL_SRC) src/monaco_vlg.h
 		-s EXPORT_NAME='VeloAPIDemo' \
 		-s SINGLE_FILE=1 \
 		-s EXPORTED_RUNTIME_METHODS='["cwrap","ccall","getValue","setValue","UTF8ToString","allocateUTF8"]' \
-		-DMINIZ_NO_STDIO -DMINIZ_NO_TIME \
 		-s EXPORTED_FUNCTIONS='[$(API_EXPORTS)]' \
 		$(API_ALL_SRC) \
 		-o $(API_OUTPUT_JS)

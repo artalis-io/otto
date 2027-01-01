@@ -5,7 +5,7 @@
 include ../mk/toolchain.mk
 
 # Production build (with hardening)
-CFLAGS = $(strip $(CC_WARN) $(CC_OPT) $(CC_STD) $(CC_DEFS) $(CC_PORT_DEFS) $(CC_HARDEN))
+CFLAGS = $(strip $(CC_WARN) $(CC_OPT) $(CC_STD) $(CC_DEFS) $(CC_PORT_DEFS) $(MINIZ_DEFS) $(CC_HARDEN))
 LDFLAGS = $(strip $(LD_MATH) $(LD_THREAD) $(LD_PLATFORM) $(LD_PIE) $(LD_RELRO) $(LD_STACK))
 
 # Include paths
@@ -15,7 +15,7 @@ INCLUDES = -Iinclude -I../vendor/miniz
 VENDOR_DIR = ../vendor/miniz
 
 # Debug build (with sanitizers)
-DEBUG_CFLAGS = $(strip $(CC_WARN) $(CC_DEBUG_OPT) $(CC_STD) $(CC_DEFS) $(CC_PORT_DEFS) -DDEBUG $(CC_SANITIZE))
+DEBUG_CFLAGS = $(strip $(CC_WARN) $(CC_DEBUG_OPT) $(CC_STD) $(CC_DEFS) $(CC_PORT_DEFS) $(MINIZ_DEFS) -DDEBUG $(CC_SANITIZE))
 DEBUG_LDFLAGS = $(LD_SANITIZE)
 
 # Source files (core library - no external dependencies beyond miniz)
@@ -88,10 +88,16 @@ ALL_OBJS = $(OBJS) $(MINIZ_OBJS)
 # linker's search path with this filename and nothing would link.
 LIB_FILE = libshared.a
 
+# PDF2struc - separate sub-system (not compiled into libshared.a)
+PDF2STRUC_SRCS = src/sh_pdf2struc.c src/sh_pdf2struc_text.c
+PDF2STRUC_OBJS = $(PDF2STRUC_SRCS:.c=.o)
+PDF2STRUC_LIB = libsh_pdf2struc.a
+
 # Discard objects built with different flags. See mk/flagstamp.mk -- this
 # is the guard for `test-asan` leaving an ASan libshared.a that a later
-# `make lib` calls current.
+# `make lib` calls current, and for MINIZ_DEFS changes invalidating vendor objs.
 DEBUG_GOALS = debug test-asan
+STAMP_ARTIFACTS = $(ALL_OBJS) $(PDF2STRUC_OBJS) $(LIB_FILE) $(PDF2STRUC_LIB)
 include ../mk/flagstamp.mk
 
 # Test binaries
@@ -104,11 +110,6 @@ TEST_CSV_BIN = test_csv
 TEST_GEOJSON_BIN = test_geojson
 TEST_FS_BIN = test_fs
 TEST_EOV_BIN = test_eov
-
-# PDF2struc - separate sub-system (not compiled into libshared.a)
-PDF2STRUC_SRCS = src/sh_pdf2struc.c src/sh_pdf2struc_text.c
-PDF2STRUC_OBJS = $(PDF2STRUC_SRCS:.c=.o)
-PDF2STRUC_LIB = libsh_pdf2struc.a
 TEST_PDF2STRUC_BIN = test_pdf2struc
 TEST_PROTOBUF_BIN = test_protobuf
 TEST_INFLATE_BIN = test_inflate
@@ -133,11 +134,13 @@ cppcheck:
 	cppcheck --enable=warning,performance,portability --suppress=missingIncludeSystem \
 	  --suppress=duplicateAssignExpression \
 	  -i ../vendor \
+	  -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
 	  --error-exitcode=1 --inline-suppr --std=c11 $(INCLUDES) \
 	  $(SRCS)
 
 cppcheck-all:
 	cppcheck --enable=all --suppress=missingIncludeSystem --suppress=unusedFunction \
+	  -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES \
 	  --std=c11 $(INCLUDES) $(SRCS)
 .PHONY: all clean test test-asan test-pal test-font test-json test-xml test-csv test-geojson test-fs test-sha256 test-eov test-pdf2struc test-protobuf test-inflate fuzz fuzz-lib fuzz-inflate fuzz-protobuf fuzz-pdf2struc fuzz-json fuzz-smoke font-compare lib debug generate-font-data help cppcheck cppcheck-all
 
@@ -155,7 +158,7 @@ src/%.o: src/%.c
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< $(OBJ_OUT)$@
 
 $(VENDOR_DIR)/%.o: $(VENDOR_DIR)/%.c
-	$(CC) $(CFLAGS) -I$(VENDOR_DIR) -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -c $< $(OBJ_OUT)$@
+	$(CC) $(CFLAGS) -I$(VENDOR_DIR) -c $< $(OBJ_OUT)$@
 
 # Test binaries
 $(TEST_BIN): tests/test_shared.c $(LIB_FILE)
@@ -324,7 +327,7 @@ debug: clean all
 #   ./fuzz_protobuf tests/fuzz/corpus_protobuf/ -max_total_time=60
 # ============================================================================
 FUZZ_CC = clang
-FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all               -g -O1 -std=c11 -D_GNU_SOURCE -D_USE_MATH_DEFINES
+FUZZ_CFLAGS = -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all -g -O1 -std=c11 -D_GNU_SOURCE -D_USE_MATH_DEFINES $(MINIZ_DEFS)
 FUZZ_LIB = libshared_fuzz.a
 
 fuzz: fuzz-inflate fuzz-protobuf fuzz-pdf2struc fuzz-json
@@ -334,7 +337,7 @@ fuzz-lib:
 	$(FUZZ_CC) $(FUZZ_CFLAGS) $(INCLUDES) -c $(PDF2STRUC_SRCS)
 	# sh_inflate is a miniz wrapper, so the fuzz archive needs miniz in it
 	# too -- the same flags the normal rule at the top of this file uses.
-	$(FUZZ_CC) $(FUZZ_CFLAGS) -I$(VENDOR_DIR) -DMINIZ_NO_STDIO -DMINIZ_NO_TIME -c $(MINIZ_SRCS)
+	$(FUZZ_CC) $(FUZZ_CFLAGS) -I$(VENDOR_DIR) -c $(MINIZ_SRCS)
 	ar rcs $(FUZZ_LIB) $(notdir $(OBJS)) $(notdir $(PDF2STRUC_OBJS)) $(notdir $(MINIZ_OBJS))
 
 fuzz-inflate: fuzz-lib
@@ -381,7 +384,7 @@ FUZZ_WORK ?= build/fuzz-corpus
 # Clean
 clean:
 	rm -f $(BUILD_STAMP)
-	rm -f $(OBJS) $(MINIZ_OBJS) $(LIB_FILE) $(TEST_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN) $(FONT_COMPARE_BIN) $(FUZZ_LIB) fuzz_inflate fuzz_protobuf fuzz_pdf2struc fuzz_json
+	rm -f $(OBJS) $(MINIZ_OBJS) $(LIB_FILE) $(TEST_BIN) $(TEST_FONT_BIN) $(TEST_JSON_BIN) $(TEST_XML_BIN) $(TEST_CSV_BIN) $(TEST_GEOJSON_BIN) $(TEST_FS_BIN) $(TEST_SHA256_BIN) $(TEST_EOV_BIN) $(TEST_PROTOBUF_BIN) $(TEST_INFLATE_BIN) $(TEST_PAL_BIN) $(FONT_COMPARE_BIN) $(FUZZ_LIB) fuzz_inflate fuzz_protobuf fuzz_pdf2struc fuzz_json
 	@rm -f *.obj *.pdb *.ilk *.exp 2>/dev/null || true
 	rm -f $(PDF2STRUC_OBJS) $(PDF2STRUC_LIB) $(TEST_PDF2STRUC_BIN)
 	rm -f tests/soft_*.png tests/compare.html
@@ -389,7 +392,7 @@ clean:
 # Dependencies
 src/sh_geo.o: include/sh_geo.h include/shared.h
 src/sh_protobuf.o: include/sh_protobuf.h
-src/sh_inflate.o: include/sh_inflate.h $(VENDOR_DIR)/miniz.h $(VENDOR_DIR)/miniz_tinfl.h
+src/sh_inflate.o: include/sh_inflate.h include/sh_miniz.h $(VENDOR_DIR)/miniz.h $(VENDOR_DIR)/miniz_tinfl.h
 src/sh_pbf.o: include/sh_pbf.h include/sh_protobuf.h include/sh_inflate.h
 src/sh_font.o: include/sh_font.h
 src/sh_font_data.o: include/sh_font.h
