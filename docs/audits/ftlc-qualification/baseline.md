@@ -4,13 +4,14 @@
 
 OTTO is a single monorepo (`https://github.com/artalis-io/otto`) containing all nine core C libraries plus one Git submodule (`vendor/keel`, pinned at `5916635132e69423cc6c1f8735f7ce29d4485b80` on historical branch and updated to Keel v3.6.9 on `origin/main`). Vendored `miniz` (`vendor/miniz/`, 3.1.0), `TRE` (`vendor/tre/`, musl BSD regex), and `Clay` (`vendor/clay/`) are committed in-tree.
 
-Three source states are strictly separated throughout this qualification:
+Four source states are strictly separated throughout this qualification:
 
 | State | Commit SHA | Tree SHA | Core TUs | Test Suites | Notes |
 |---|---|---|---|---|---|
 | **Historical experiment** (`fix/surge-audit-counts-and-precision`) | `ad177d22752cb8f30dc4666496984e4056c52397` | `fa9a32f661368b851adec66371e60eb76b8a2427` | 208 | 53 | Preserved untouched in original scratch directory |
 | **Frozen `origin/main`** (`v0.1.0`) | `42a62df91c708671cdd48473f7be7437aaf037d3` | `362f7c2c155141ce2f81be06ffe6f5dd0c23cc67` | 214 | 58 | Adds 6 Surge loading/axle `.c` files & 5 Surge tests (`test_axle`, `test_loading`, `test_loading_v2`, `test_loading_v2_oom`, `test_loading_v2_cancel`) |
-| **Combined corrected tree** (`42a62df9` + PRs #260–#265) | `c271095a22a6c21ab68f6f3502c05c6951492d7e` | `2902f6cac5aa33ce5fe3dfc4ee0cfa2c72c4e48b` | 214 | 59 | Adds `shared/tests/test_render.c` and all remediation fixes; synced identically to both hosts |
+| **Pre-merge combined tree** (`42a62df9` + PRs #260–#265) | `c271095a22a6c21ab68f6f3502c05c6951492d7e` | `2902f6cac5aa33ce5fe3dfc4ee0cfa2c72c4e48b` | 214 | 59 | Adds `shared/tests/test_render.c` and remediation fixes #260–#265; used for full 14-profile matrix & incremental-build measurements |
+| **Final integrated `main`** (PRs #260–#265, #267–#269) | `f7e29d6e8f89ec93c31522529ff2556a332e3fca` | `58ac51b7355450201af771e15cd477c5117e8dd2` | 214 | 60 (core helper) | Adds #262 Hopcroft-Karp/aliasing/5k-oracle fixes, #267 macOS GCC SDK link fix, #268 `scripts/ftlc-check.sh` (includes `test_edge_cases`), and #269 Locus `ß/ẞ -> ss` v5 index bump; re-qualified end-to-end on both hosts (`final_main_macos.json`, `final_main_linux.json`) |
 
 ## 2. Host Hardware & OS Inventory
 
@@ -41,7 +42,7 @@ Three source states are strictly separated throughout this qualification:
 |---|---|---|---|
 | FTLC | `/home/lab/ftlc-otto-qual-20261231/bin/ftlc` | `ftlc 0.5.10 (x64-linux)` | `855dd1b0cedc05b9b3780219dd28a95a7ead1ddfec97196647e11a4c7832ebc0` |
 | Ubuntu Clang 18 | `/usr/bin/clang-18` | `Ubuntu clang version 18.1.3 (1ubuntu1)` | `8ef402d453d1ba4902e4ee0f0f847f6cfa01400c95aa43c24e97818b9c0e3f45` |
-| Ubuntu GCC 14 | `/usr/bin/gcc-14` | `gcc-14 (Ubuntu 14.2.0-4ubuntu2~24.04.1) 14.2.0` | `ce298ce0c8fbdaa4b43f6e0596e37d25a35a07b5c743cb26f11815b76fccf90d` |
+| Ubuntu GCC 14 | `/usr/bin/gcc-14` | `gcc-14 (Ubuntu 14.2.0-4ubuntu2~24.04.1) 14.2.0` | `ce298ce0c8fbdaa4b43f6e0596e37d25a35a07b5c743cb26f11815b76fccf90d` *(2026-12-31 pre-merge matrix)*; `ba2a9fe997751b41a28af4443b92baf29c868fa12b0ee563b3c85b40cf21b205` *(2027-01-01 final `main` qualification after host OS package update)* |
 | Ubuntu GCC 13 | `/usr/bin/gcc-13` | `gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0` | `1b99826121ae6682a634e5efe09bd3e3df58ce58e0b28f849114ab5b89139c26` |
 | GNU `ld` | `/usr/bin/ld` | `GNU ld (GNU Binutils for Ubuntu) 2.42` | `e9ceb054c12207970f2726dfc07e9a66b411602748628baf27399f02a9bbb31b` |
 | Ubuntu `lld` | `/usr/bin/ld.lld` | `Ubuntu LLD 18.1.3` | `7ad9a0e8fe6d0e79b71172d731e33872c0274e49fceb7b516d774876d5a58ade` |
@@ -59,7 +60,7 @@ Both FTLC binaries matched the official `rysana-os/ftlc` release `0.5.10` SHA-25
 | Solomon VRPTW Corpus | `surge/benchmarks/solomon/*.txt` | 56 instances (in-tree under `42a62df9`) |
 | Baseline Git Bundle | `otto-42a62df9.bundle` | `05ee700ef17792da2ce09ef851ba36f784f5628f5f7bbfac77858777873d819b` |
 | Corrected Git Bundle | `otto-corrected.bundle` | `d517b309ea86fa17f50cd29f64fc4fbf191efdc6e7c529d823762b56ab69a9b7` |
-| Evidence Manifest (`evidence_manifest.sha256`) | Durable evidence dir (19 artifacts) | Includes SHA-256 digests of all 11 JSON evidence files, 6 reproduction scripts, and both Git bundles |
+| Evidence Manifest (`evidence_manifest.sha256`) | Durable evidence dir (26 artifacts on macOS; 12 Linux-side artifacts on `rtx-85b4`) | Includes SHA-256 digests of all 17 JSON evidence files (including `final_main_macos.json` & `final_main_linux.json`), 7 Python reproduction scripts (including `qual_final_main.py`), and both Git bundles |
 
 ## 5. Baseline Reproduction Summary (`42a62df9`)
 
