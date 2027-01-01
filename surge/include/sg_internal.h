@@ -300,6 +300,53 @@ typedef struct {
     uint64_t *route_generation;  /* [num_vehicles] */
 } SGRouteSolution;
 
+/*
+ * Solver-owned bounded pool of reusable SGRouteSolution arenas.
+ *
+ * Ownership & lifetime invariants:
+ *   1. Exclusive ownership: an SGRouteSolution enters the pool ONLY via
+ *      sg_route_solution_free(sol, ctx) or sg_route_restore_from_backup_ctx(),
+ *      after the caller relinquishes all live references. Under ASan, idle
+ *      pooled arena buffers are poisoned so stale-pointer access traps.
+ *   2. Exact layout match: every pooled entry matches pool->key (arena size,
+ *      used bytes, vehicle/request/stride/dimension/commodity/exclusion counts).
+ *      Any mismatch drains stale entries immediately (large -> small safety).
+ *   3. Bounded retention: retains at most SG_SOL_POOL_MAX_SLOTS entries AND
+ *      SG_SOL_POOL_MAX_BYTES total arena bytes during a solve; sg_scratch_free()
+ *      drains the pool to 0 bytes on every solve exit path (normal, cancelled,
+ *      time limit, OOM, error).
+ *   4. Context isolation: sg_context_clone() and shadow_init() zero sol_pool on
+ *      creation; pools are never shared across threads or contexts.
+ *   5. Context destruction: sg_free() drains any remaining pooled arenas.
+ */
+#define SG_SOL_POOL_MAX_SLOTS 4U
+#define SG_SOL_POOL_MAX_BYTES (64U * 1024U * 1024U)
+
+typedef struct {
+    size_t arena_capacity;
+    size_t arena_used;
+    uint32_t num_vehicles;
+    uint32_t total_requests;
+    uint32_t route_stride;
+    uint32_t stop_stride;
+    uint32_t break_stride;
+    uint32_t dimension_count;
+    uint32_t num_commodities;
+    uint32_t num_exclusion_groups;
+} SGSolutionPoolKey;
+
+typedef struct {
+    SGRouteSolution *slots[SG_SOL_POOL_MAX_SLOTS];
+    uint32_t count;
+    size_t bytes;
+    size_t peak_bytes;
+    SGSolutionPoolKey key;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t returns_pooled;
+    uint64_t returns_dropped;
+} SGSolutionPool;
+
 static inline void sg_route_generation_bump(SGRouteSolution *sol, uint32_t v) {
     if (sol->route_generation) sol->route_generation[v]++;
 }
@@ -559,6 +606,9 @@ struct SGContext {
 
     /* Pre-computed arena size for fast solution copy */
     size_t solution_arena_size;
+
+    /* Solver-owned bounded pool of reusable solution arenas */
+    SGSolutionPool sol_pool;
 
     /* Pre-allocated scratch buffers (valid between sg_scratch_init/free) */
     SGScratchBuffers scratch;
@@ -1196,6 +1246,7 @@ int sg_route_solution_is_better(const void *candidate, const void *current_best,
                                  void *user_ctx);
 void sg_scratch_init(SGContext *ctx);
 void sg_scratch_free(SGContext *ctx);
+void sg_solution_pool_drain(SGContext *ctx);
 
 /* sg_cost.c */
 double sg_euclid(double ax, double ay, double bx, double by);
@@ -1481,6 +1532,7 @@ int sg_route_find_best_insertion_no_new_vehicle(const SGContext *ctx, const SGRo
                                                 uint32_t *best_delivery_pos_out,
                                                 double *best_route_distance_out);
 void sg_route_restore_from_backup(SGRouteSolution *sol, SGRouteSolution *backup);
+void sg_route_restore_from_backup_ctx(SGContext *ctx, SGRouteSolution *sol, SGRouteSolution *backup);
 int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
                                uint32_t req, int depth, uint32_t target_v,
                                uint8_t *chain_visited, int *budget,

@@ -837,6 +837,7 @@ static SGStatus shadow_init(SGContext *ctx, SGContext *shadow) {
     shadow->violations_capacity = 0;
     memset(&shadow->stats, 0, sizeof(shadow->stats));
     memset(&shadow->scratch, 0, sizeof(shadow->scratch));
+    memset(&shadow->sol_pool, 0, sizeof(shadow->sol_pool));
     memset(&shadow->penalty, 0, sizeof(shadow->penalty));
     clear_error(shadow);
     /* No physical search is allowed to replace a supplied witness. Ordinary

@@ -19339,6 +19339,7 @@ static void test_travel_matrix_bounds(void) {
 }
 #include "test_loading_integration.h"
 #include "test_validation_oom.h"
+#include "test_solution_pool.h"
 
 /* Exercise both the ctx->scratch fast-path and the uninitialized-scratch heap
  * fallback in sg_educate_2opt_intra and sg_educate_or_opt_intra, including both
@@ -20078,6 +20079,15 @@ int main(void) {
     /* S27d: Zone-ruin Phase 2 (non-threaded) */
     RUN_TEST(test_s27d_zone_ruin_phase2_solve);
 
+    /* Solution arena pool ownership, bounds, heterogeneous, cancel/OOM, clone isolation */
+    RUN_TEST(test_solution_pool_recycle_and_drain_on_solve);
+    RUN_TEST(test_solution_pool_ownership_and_restore_transfer);
+    RUN_TEST(test_solution_pool_bounds_and_heterogeneous_eviction);
+    RUN_TEST(test_solution_pool_cancel_and_oom_cleanup);
+#ifdef SG_HAS_THREADS
+    RUN_TEST(test_solution_pool_parallel_clone_isolation);
+#endif
+
 #ifdef SG_HAS_THREADS
     /* S27b: Population infrastructure (threaded) */
     RUN_TEST(test_s27b_population_pool_size_25);
@@ -20093,9 +20103,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 517);
+    assert(tests_run == 522);
 #else
-    assert(tests_run == 492);
+    assert(tests_run == 496);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

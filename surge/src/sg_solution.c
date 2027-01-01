@@ -1,5 +1,23 @@
 #include "sg_internal.h"
 
+#if defined(__SANITIZE_ADDRESS__)
+#  define SG_POOL_ASAN 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define SG_POOL_ASAN 1
+#  endif
+#endif
+
+#ifdef SG_POOL_ASAN
+void __asan_poison_memory_region(void const volatile *addr, size_t size);
+void __asan_unpoison_memory_region(void const volatile *addr, size_t size);
+#  define SG_POOL_POISON(p, n)   __asan_poison_memory_region((p), (n))
+#  define SG_POOL_UNPOISON(p, n) __asan_unpoison_memory_region((p), (n))
+#else
+#  define SG_POOL_POISON(p, n)   ((void)0)
+#  define SG_POOL_UNPOISON(p, n) ((void)0)
+#endif
+
 void sg_bootstrap_solution_reset(SGBootstrapSolution *sol) {
     if (!sol) {
         return;
@@ -1065,30 +1083,124 @@ static ARStatus sg_route_solution_init_for_copy(const SGContext *ctx, SGRouteSol
     sol->route_generation = (uint64_t *)sh_arena_alloc(sol->arena,
         (size_t)num_veh * sizeof(uint64_t));
 
+    if (!sol->route_generation) {
+        sh_arena_free(sol->arena);
+        memset(sol, 0, sizeof(*sol));
+        return AR_STATUS_OUT_OF_MEMORY;
+    }
+
     return AR_STATUS_OK;
+}
+
+static SGSolutionPoolKey sg_solution_pool_make_key(const SGContext *ctx,
+                                                   const SGRouteSolution *sol) {
+    SGSolutionPoolKey key;
+    memset(&key, 0, sizeof(key));
+    key.arena_capacity = sol->arena ? sol->arena->capacity : 0;
+    key.arena_used = sol->arena ? sh_arena_used(sol->arena) : 0;
+    key.num_vehicles = sol->num_vehicles;
+    key.total_requests = sol->base.total_requests;
+    key.route_stride = sol->route_stride;
+    key.stop_stride = sol->stop_stride;
+    key.break_stride = sol->break_stride;
+    key.dimension_count = ctx->dimension_count;
+    key.num_commodities = ctx->num_commodities;
+    key.num_exclusion_groups = ctx->num_exclusion_groups;
+    return key;
+}
+
+void sg_solution_pool_drain(SGContext *ctx) {
+    uint32_t idx;
+    if (!ctx) {
+        return;
+    }
+    for (idx = 0; idx < ctx->sol_pool.count; idx++) {
+        SGRouteSolution *s = ctx->sol_pool.slots[idx];
+        ctx->sol_pool.slots[idx] = NULL;
+        if (s) {
+            if (s->arena && s->arena->buffer) {
+                SG_POOL_UNPOISON(s->arena->buffer, s->arena->capacity);
+            }
+            sg_route_solution_reset(s);
+            free(s);
+        }
+    }
+    ctx->sol_pool.count = 0;
+    ctx->sol_pool.bytes = 0;
+    memset(&ctx->sol_pool.key, 0, sizeof(ctx->sol_pool.key));
 }
 
 void *sg_route_solution_copy(const void *solution, void *user_ctx) {
     const SGRouteSolution *src = (const SGRouteSolution *)solution;
-    const SGContext *ctx = (const SGContext *)user_ctx;
-    SGRouteSolution *dst;
+    SGContext *ctx = (SGContext *)user_ctx;
+    SGRouteSolution *dst = NULL;
 
     if (!src || !ctx) {
         return NULL;
     }
 
-    dst = (SGRouteSolution *)calloc(1, sizeof(*dst));
-    if (!dst) {
-        return NULL;
-    }
+    if (src->arena && src->arena->buffer && ctx->solution_arena_size > 0 &&
+        src->arena->capacity == ctx->solution_arena_size &&
+        sh_arena_used(src->arena) <= ctx->solution_arena_size &&
+        src->num_vehicles == ctx->num_vehicles &&
+        src->base.total_requests == ctx->num_requests &&
+        (src->route_stop_load != NULL) == (ctx->dimension_count > 0) &&
+        (src->route_commodities != NULL) == (ctx->num_commodities > 0) &&
+        (src->route_exclusion_counts != NULL) == (ctx->num_exclusion_groups > 0)) {
+        /* Fast path: reuse bounded solver-owned arena pool when layout matches */
+        SGSolutionPool *pool = &ctx->sol_pool;
+        SGSolutionPoolKey want = sg_solution_pool_make_key(ctx, src);
+        size_t used = want.arena_used;
 
-    if (src->arena && ctx->solution_arena_size > 0) {
-        /* Fast path: single arena alloc + single memcpy */
-        if (sg_route_solution_init_for_copy(ctx, dst) != AR_STATUS_OK) {
-            free(dst);
-            return NULL;
+        if (pool->count > 0) {
+            if (memcmp(&pool->key, &want, sizeof(want)) != 0) {
+                sg_solution_pool_drain(ctx);
+            } else {
+                SGRouteSolution *cand = pool->slots[--pool->count];
+                pool->slots[pool->count] = NULL;
+                if (cand && cand->arena && cand->arena->buffer &&
+                    cand->arena->capacity >= used) {
+                    pool->bytes -= cand->arena->capacity;
+                    SG_POOL_UNPOISON(cand->arena->buffer, cand->arena->capacity);
+                    pool->hits++;
+                    dst = cand;
+                } else if (cand) {
+                    if (cand->arena) {
+                        if (pool->bytes >= cand->arena->capacity) {
+                            pool->bytes -= cand->arena->capacity;
+                        } else {
+                            pool->bytes = 0;
+                        }
+                        if (cand->arena->buffer) {
+                            SG_POOL_UNPOISON(cand->arena->buffer, cand->arena->capacity);
+                        }
+                    }
+                    sg_route_solution_reset(cand);
+                    free(cand);
+                }
+            }
         }
-        memcpy(dst->arena->buffer, src->arena->buffer, sh_arena_used(src->arena));
+
+        if (!dst) {
+            pool->misses++;
+            dst = (SGRouteSolution *)calloc(1, sizeof(*dst));
+            if (!dst) {
+                return NULL;
+            }
+            if (sg_route_solution_init_for_copy(ctx, dst) != AR_STATUS_OK) {
+                free(dst);
+                return NULL;
+            }
+            if (sh_arena_used(dst->arena) != used) {
+                sg_route_solution_reset(dst);
+                free(dst);
+                return NULL;
+            }
+        }
+
+        dst->arena->used = used;
+        memcpy(dst->arena->buffer, src->arena->buffer, used);
+        dst->report_flex_waited = NULL;
         dst->base.num_assigned = src->base.num_assigned;
         dst->base.num_unassigned = src->base.num_unassigned;
         dst->vehicles_used = src->vehicles_used;
@@ -1096,6 +1208,10 @@ void *sg_route_solution_copy(const void *solution, void *user_ctx) {
         memcpy(dst->violations, src->violations, sizeof(dst->violations));
     } else {
         /* Legacy path (non-arena solutions) */
+        dst = (SGRouteSolution *)calloc(1, sizeof(*dst));
+        if (!dst) {
+            return NULL;
+        }
         if (sg_route_solution_init(ctx, dst) != AR_STATUS_OK) {
             free(dst);
             return NULL;
@@ -1226,10 +1342,55 @@ void *sg_route_solution_copy(const void *solution, void *user_ctx) {
 
 void sg_route_solution_free(void *solution, void *user_ctx) {
     SGRouteSolution *sol = (SGRouteSolution *)solution;
-    (void)user_ctx;
+    SGContext *ctx = (SGContext *)user_ctx;
 
     if (!sol) {
         return;
+    }
+
+    if (ctx && sol->arena && sol->arena->buffer && ctx->solution_arena_size > 0 &&
+        sol->arena->capacity == ctx->solution_arena_size &&
+        sol->arena->used > 0 && sol->arena->used <= sol->arena->capacity) {
+        SGSolutionPool *pool = &ctx->sol_pool;
+        size_t cap = sol->arena->capacity;
+        uint32_t idx;
+
+        /* Defensive guard: never double-pool the same solution or arena. */
+        for (idx = 0; idx < pool->count; idx++) {
+            if (pool->slots[idx] == sol || pool->slots[idx]->arena == sol->arena) {
+                return;
+            }
+        }
+
+        {
+            SGSolutionPoolKey key = sg_solution_pool_make_key(ctx, sol);
+            if (pool->count > 0 && memcmp(&pool->key, &key, sizeof(key)) != 0) {
+                sg_solution_pool_drain(ctx);
+            }
+
+            if (cap <= SG_SOL_POOL_MAX_BYTES &&
+                pool->count < SG_SOL_POOL_MAX_SLOTS &&
+                pool->bytes <= SG_SOL_POOL_MAX_BYTES - cap) {
+                /* Free non-arena sidecar before pooling */
+                free(sol->report_flex_waited);
+                sol->report_flex_waited = NULL;
+
+                SG_POOL_POISON(sol->arena->buffer, cap);
+                if (pool->count == 0) {
+                    pool->key = key;
+                }
+                pool->slots[pool->count++] = sol;
+                pool->bytes += cap;
+                if (pool->bytes > pool->peak_bytes) {
+                    pool->peak_bytes = pool->bytes;
+                }
+                pool->returns_pooled++;
+                return;
+            }
+            pool->returns_dropped++;
+        }
+    } else if (ctx && sol->arena) {
+        ctx->sol_pool.returns_dropped++;
     }
 
     sg_route_solution_reset(sol);
@@ -1775,6 +1936,12 @@ void sg_scratch_init(SGContext *ctx) {
     int any_flex = 0;
 
     if (!ctx) return;
+    sg_solution_pool_drain(ctx);
+    ctx->sol_pool.hits = 0;
+    ctx->sol_pool.misses = 0;
+    ctx->sol_pool.returns_pooled = 0;
+    ctx->sol_pool.returns_dropped = 0;
+    ctx->sol_pool.peak_bytes = 0;
     s = &ctx->scratch;
     memset(s, 0, sizeof(*s));
 
@@ -1903,4 +2070,5 @@ void sg_scratch_free(SGContext *ctx) {
         sh_arena_free(ctx->scratch.arena);
     }
     memset(&ctx->scratch, 0, sizeof(ctx->scratch));
+    sg_solution_pool_drain(ctx);
 }

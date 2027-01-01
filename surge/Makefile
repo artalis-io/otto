@@ -143,7 +143,7 @@ src/sg_axle.o: src/sg_axle.h src/sg_loading_search.h
 src/sg_loading.o: src/sg_loading_search.h
 src/sg_loading_model.o src/sg_loading_v2.o src/sg_loading_v2_json.o: src/sg_loading_v2_internal.h src/sg_axle.h
 
-$(TEST_BIN): tests/test_surge.c tests/test_loading_integration.h tests/test_validation_oom.h src/sg_validate.c $(LIB_FILE) ../arbor/libarbor.a ../shared/libshared.a src/sg_api_counts.h
+$(TEST_BIN): tests/test_surge.c tests/test_loading_integration.h tests/test_validation_oom.h tests/test_solution_pool.h src/sg_validate.c $(LIB_FILE) ../arbor/libarbor.a ../shared/libshared.a src/sg_api_counts.h
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(call link_lib,.,surge) $(call link_lib,../arbor,arbor) $(call link_lib,../shared,shared) $(LDFLAGS) $(EXE_OUT)$@
 
 # CLI tools. surge_solve: request JSON -> solution JSON (the CLI companion to the

@@ -24,9 +24,9 @@ static void sg_postprocess_guarded(SGContext *ctx, SGRouteSolution *best,
     (void)op(ctx, best);
     if (snap) {
         if (!sg_route_solution_validate(best, (void *)ctx)) {
-            sg_route_restore_from_backup(best, snap);   /* undo; frees snap */
+            sg_route_restore_from_backup_ctx((SGContext *)ctx, best, snap);   /* undo; frees snap */
         } else {
-            sg_route_solution_free(snap, NULL);
+            sg_route_solution_free(snap, (void *)ctx);
         }
     }
 }
@@ -1104,9 +1104,9 @@ static SGStatus sg_solve_route_model(SGContext *ctx) {
             sg_penalty_free(&ctx->penalty);
             free(ctx->frozen_vehicle_map); ctx->frozen_vehicle_map = NULL;
             free(ctx->modified_vehicles); ctx->modified_vehicles = NULL;
-            sg_scratch_free(ctx);
-            sg_route_solution_reset(&initial);
             ar_alns_free(alns);
+            sg_route_solution_reset(&initial);
+            sg_scratch_free(ctx);
             return SG_STATUS_ERROR;
         }
         ar_alns_get_stats(alns, &ar_stats);
@@ -1345,10 +1345,10 @@ skip_phase15:
             sg_penalty_free(&ctx->penalty);
             free(ctx->frozen_vehicle_map); ctx->frozen_vehicle_map = NULL;
             free(ctx->modified_vehicles); ctx->modified_vehicles = NULL;
-            sg_scratch_free(ctx);
+            ar_alns_free(alns);
             sg_route_solution_reset(&initial);
             sg_route_solution_free(p1_best, NULL);
-            ar_alns_free(alns);
+            sg_scratch_free(ctx);
             return SG_STATUS_ERROR;
         }
         ar_alns_get_stats(alns, &ar_stats);

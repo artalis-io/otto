@@ -1125,13 +1125,13 @@ static void sg_repair_ejection_fallback(SGContext *ctx, SGRouteSolution *sol) {
             double cost_after = sg_route_solution_cost(sol, (void *)ctx);
             if (cost_after >= cost_before) {
                 /* Ejection made cost worse — undo */
-                sg_route_restore_from_backup(sol, backup);
+                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
             } else {
-                sg_route_solution_free(backup, NULL);
+                sg_route_solution_free(backup, (void *)ctx);
                 cost_before = cost_after;
             }
         } else {
-            sg_route_solution_free(backup, NULL);
+            sg_route_solution_free(backup, (void *)ctx);
         }
 
         if (chain_visited) chain_visited[req] = 0;
