@@ -4804,6 +4804,103 @@ void test_lap_exhaustive_reference(void) {
                                     RALPH_LAP_MINIMIZE, rsol, NULL, &tot);
         ASSERT(st == RALPH_LAP_INFEASIBLE, "Dense-fallback sparse LAP returns INFEASIBLE on empty row");
     }
+
+    /* Square MAXIMIZE & MINIMIZE with explicit forbidden pairs (cold + warm-start)
+     * Exercises cost == ws->work_cost aliasing without priorities. */
+    {
+        double sq_max[9] = {
+            100.0, 40.0, 10.0,
+             20.0, 50.0, 30.0,
+             15.0, 25.0, 60.0
+        };
+        int forb_r[1] = {0};
+        int forb_c[1] = {0};
+        int rsol[3] = {-1, -1, -1};
+        double u_dual[3] = {0}, v_dual[3] = {0};
+        double tot = -999.0;
+
+        RalphLapWorkspace *ws = ralph_lap_workspace_create(3);
+        ASSERT(ws != NULL, "Workspace created for square MAXIMIZE forbidden warm-start test");
+        ASSERT(ralph_lap_warm_start_valid(ws) == 0, "Fresh workspace has no warm-start state");
+
+        RalphLapProblem prob = {
+            .n = 3, .m = 3,
+            .cost_type = RALPH_LAP_COST_DENSE,
+            .dense_cost = sq_max,
+            .objective = RALPH_LAP_MAXIMIZE
+        };
+        RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+        opts.num_forbidden = 1;
+        opts.forbidden_rows = forb_r;
+        opts.forbidden_cols = forb_c;
+        opts.warm_start = 1;
+
+        RalphLapResult res = {.row_sol = rsol, .u = u_dual, .v = v_dual, .costs = &tot};
+        RalphLapStatus st = ralph_lap_solve_ex(&prob, &opts, &res, ws);
+        ASSERT(st == RALPH_LAP_SUCCESS, "Square MAXIMIZE + explicit forbidden (cold) succeeded");
+        ASSERT(rsol[0] == 1 && rsol[1] == 0 && rsol[2] == 2,
+               "Cold MAXIMIZE picked exact optimal matching (0->1, 1->0, 2->2)");
+        ASSERT_NEAR(tot, 120.0, 1e-6, "Square MAXIMIZE + explicit forbidden (cold) reports +120.0");
+        ASSERT_NEAR(u_dual[0] + u_dual[1] + u_dual[2] + v_dual[0] + v_dual[1] + v_dual[2],
+                    120.0, 1e-6, "Cold MAXIMIZE dual sum equals +120.0");
+        ASSERT(ralph_lap_warm_start_valid(ws) == 1, "Cold solve populated warm-start state");
+
+        /* Second solve with identical costs: exercises warm_output path */
+        rsol[0] = rsol[1] = rsol[2] = -1;
+        tot = -999.0;
+        st = ralph_lap_solve_ex(&prob, &opts, &res, ws);
+        ASSERT(st == RALPH_LAP_SUCCESS, "Square MAXIMIZE + explicit forbidden (warm same) succeeded");
+        ASSERT(rsol[0] == 1 && rsol[1] == 0 && rsol[2] == 2,
+               "Warm MAXIMIZE picked exact optimal matching (0->1, 1->0, 2->2)");
+        ASSERT_NEAR(tot, 120.0, 1e-6, "Square MAXIMIZE + explicit forbidden (warm same) reports +120.0");
+        ASSERT_NEAR(u_dual[0] + u_dual[1] + u_dual[2] + v_dual[0] + v_dual[1] + v_dual[2],
+                    120.0, 1e-6, "Warm MAXIMIZE dual sum equals +120.0");
+
+        /* Third solve with perturbed costs: drives num_free > 0 into warm repair */
+        double sq_max_pert[9] = {
+            100.0, 10.0, 90.0,
+             20.0, 80.0, 30.0,
+             70.0, 25.0, 10.0
+        };
+        prob.dense_cost = sq_max_pert;
+        rsol[0] = rsol[1] = rsol[2] = -1;
+        tot = -999.0;
+        st = ralph_lap_solve_ex(&prob, &opts, &res, ws);
+        ASSERT(st == RALPH_LAP_SUCCESS, "Square MAXIMIZE + explicit forbidden (warm perturbed) succeeded");
+        /* Best avoiding (0,0): (0,2)=90 + (1,1)=80 + (2,0)=70 = 240 */
+        ASSERT(rsol[0] == 2 && rsol[1] == 1 && rsol[2] == 0,
+               "Perturbed warm MAXIMIZE updated matching to (0->2, 1->1, 2->0)");
+        ASSERT_NEAR(tot, 240.0, 1e-6, "Perturbed warm MAXIMIZE reports +240.0");
+        ASSERT_NEAR(u_dual[0] + u_dual[1] + u_dual[2] + v_dual[0] + v_dual[1] + v_dual[2],
+                    240.0, 1e-6, "Perturbed warm MAXIMIZE dual sum equals +240.0");
+
+        /* MINIMIZE warm-start with explicit forbidden (exercises work_cost != cost guard) */
+        ralph_lap_warm_start_clear(ws);
+        double sq_min[9] = {
+             1.0, 20.0, 50.0,
+            15.0,  5.0, 30.0,
+            40.0, 25.0, 10.0
+        };
+        prob.dense_cost = sq_min;
+        prob.objective = RALPH_LAP_MINIMIZE;
+        rsol[0] = rsol[1] = rsol[2] = -1;
+        tot = -999.0;
+        st = ralph_lap_solve_ex(&prob, &opts, &res, ws);
+        ASSERT(st == RALPH_LAP_SUCCESS && ralph_lap_warm_start_valid(ws) == 1,
+               "Square MINIMIZE + explicit forbidden (cold) succeeded and saved warm state");
+        /* Best avoiding (0,0): (0,1)=20 + (1,0)=15 + (2,2)=10 = 45 */
+        ASSERT_NEAR(tot, 45.0, 1e-6, "Square MINIMIZE + explicit forbidden (cold) reports 45.0");
+
+        rsol[0] = rsol[1] = rsol[2] = -1;
+        tot = -999.0;
+        st = ralph_lap_solve_ex(&prob, &opts, &res, ws);
+        ASSERT(st == RALPH_LAP_SUCCESS, "Square MINIMIZE + explicit forbidden (warm) succeeded");
+        ASSERT(rsol[0] == 1 && rsol[1] == 0 && rsol[2] == 2,
+               "Warm MINIMIZE picked exact optimal matching (0->1, 1->0, 2->2)");
+        ASSERT_NEAR(tot, 45.0, 1e-6, "Square MINIMIZE + explicit forbidden (warm) reports 45.0");
+
+        ralph_lap_workspace_free(ws);
+    }
 }
 
 /*

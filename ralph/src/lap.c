@@ -456,17 +456,19 @@ static RalphLapStatus lap_solve_internal(
     }
 
     /* Copy cost matrix, negate if maximizing
-     * IMPORTANT: Preserve INFINITY values so forbidden edges stay forbidden */
+     * IMPORTANT: Preserve INFINITY values so forbidden edges stay forbidden.
+     * Guard work_cost != cost because callers (e.g. ralph_lap_solve_ex) may
+     * pre-populate ws->work_cost with forbidden/qualification modifications. */
     if (objective == RALPH_LAP_MAXIMIZE) {
-        for (i = 0; i < n * n; i++) {
-            if (is_infinite(cost[i])) {
-                work_cost[i] = RALPH_LAP_INFINITY;
+        for (size_t idx = 0; idx < (size_t)n * (size_t)n; idx++) {
+            if (is_infinite(cost[idx])) {
+                work_cost[idx] = RALPH_LAP_INFINITY;
             } else {
-                work_cost[i] = -cost[i];
+                work_cost[idx] = -cost[idx];
             }
         }
-    } else {
-        memcpy(work_cost, cost, n * n * sizeof(double));
+    } else if (work_cost != cost) {
+        memcpy(work_cost, cost, (size_t)n * (size_t)n * sizeof(double));
     }
 
     /* ========================================================================
@@ -989,15 +991,16 @@ static RalphLapStatus lap_solve_internal(
         }
     }
 
-    /* Compute total cost */
+    /* Compute total cost from work_cost (un-negating for MAXIMIZE) so
+     * callers passing cost == ws->work_cost get the exact original sum. */
     if (total_cost) {
         double sum = 0.0;
         #pragma omp simd reduction(+:sum)
         for (i = 0; i < n; i++) {
             int jj = row_assign[i];
-            double c = cost[i * n + jj];  /* Use original cost matrix */
+            double c = work_cost[(size_t)i * (size_t)n + (size_t)jj];
             if (c < RALPH_LAP_INFINITY * 0.5) {
-                sum += c;
+                sum += (objective == RALPH_LAP_MAXIMIZE) ? -c : c;
             }
         }
         *total_cost = sum;
@@ -1130,17 +1133,17 @@ RalphLapStatus ralph_lap_solve_warm(
 
         int use_heap = (n >= LAP_HEAP_THRESHOLD);
 
-        /* Copy cost matrix, negate if maximizing */
+        /* Copy cost matrix, negate if maximizing (safe when cost == work_cost) */
         if (objective == RALPH_LAP_MAXIMIZE) {
-            for (i = 0; i < n * n; i++) {
-                if (is_infinite(cost[i])) {
-                    work_cost[i] = RALPH_LAP_INFINITY;
+            for (size_t idx = 0; idx < (size_t)n * (size_t)n; idx++) {
+                if (is_infinite(cost[idx])) {
+                    work_cost[idx] = RALPH_LAP_INFINITY;
                 } else {
-                    work_cost[i] = -cost[i];
+                    work_cost[idx] = -cost[idx];
                 }
             }
-        } else {
-            memcpy(work_cost, cost, n * n * sizeof(double));
+        } else if (work_cost != cost) {
+            memcpy(work_cost, cost, (size_t)n * (size_t)n * sizeof(double));
         }
 
         /* Initialize from warm start data */
@@ -1534,8 +1537,10 @@ RalphLapStatus ralph_lap_solve_warm(
             double sum = 0.0;
             for (i = 0; i < n; i++) {
                 int jj = row_assign[i];
-                double c = cost[i * n + jj];
-                if (c < RALPH_LAP_INFINITY * 0.5) sum += c;
+                double c = work_cost[(size_t)i * (size_t)n + (size_t)jj];
+                if (c < RALPH_LAP_INFINITY * 0.5) {
+                    sum += (objective == RALPH_LAP_MAXIMIZE) ? -c : c;
+                }
             }
             *total_cost = sum;
         }
@@ -3934,8 +3939,7 @@ static RalphLapStatus lap_solve_standard_unified(
                     if (result->costs) result->costs[0] = prob->dense_cost[0];
                     status = RALPH_LAP_SUCCESS;
                 } else {
-                    if (opts && opts->warm_start && ws &&
-                        ws->warm_start_valid && ws->warm_start_n == n) {
+                    if (opts && opts->warm_start && ws) {
                         status = ralph_lap_solve_warm(
                             n, cost, prob->objective,
                             result->row_sol, result->col_sol,
