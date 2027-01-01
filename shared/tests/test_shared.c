@@ -4302,16 +4302,21 @@ TEST(render_fill_span_out_of_bounds_y)
 
 TEST(render_fill_span_alpha_blend)
 {
-    uint8_t pixels[4 * 4];  /* 4x1 buffer */
-    memset(pixels, 0, sizeof(pixels));  /* Black background */
+    uint8_t pixels[5 * 4];  /* 5x1 buffer: 4 SIMD + 1 scalar tail */
+    memset(pixels, 0, sizeof(pixels));  /* Transparent black background (da=0) */
 
     /* Fill with 50% white */
-    sh_fill_span(pixels, 4, 1, 0, 0, 3, SH_RGBA(255, 255, 255, 128));
+    sh_fill_span(pixels, 5, 1, 0, 0, 4, SH_RGBA(255, 255, 255, 128));
 
-    /* All pixels should be ~gray */
-    for (int x = 0; x < 4; x++) {
-        uint32_t c = sh_get_pixel(pixels, 4, 1, x, 0);
-        ASSERT(SH_COLOR_R(c) > 100 && SH_COLOR_R(c) < 160);
+    /* All pixels (SIMD lanes and scalar tail) must match exactly, including alpha */
+    uint32_t tail = sh_get_pixel(pixels, 5, 1, 4, 0);
+    ASSERT_EQ(SH_COLOR_R(tail), 128);
+    ASSERT_EQ(SH_COLOR_G(tail), 128);
+    ASSERT_EQ(SH_COLOR_B(tail), 128);
+    ASSERT_EQ(SH_COLOR_A(tail), 128);
+    for (int x = 0; x < 5; x++) {
+        uint32_t c = sh_get_pixel(pixels, 5, 1, x, 0);
+        ASSERT_EQ(c, tail);
     }
 }
 

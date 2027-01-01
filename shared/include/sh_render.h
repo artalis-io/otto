@@ -42,7 +42,17 @@ extern "C" {
 #define SH_COLOR_A(c)  ((uint8_t)(((c) >> 24) & 0xFF))
 
 /* ============================================================================
- * Span Fill (SIMD-optimized)
+ * Backend Introspection
+ * ============================================================================ */
+
+/*
+ * Return the name of the compiled SIMD backend used by sh_render.
+ * Returns one of: "avx2", "sse2", "neon", or "scalar".
+ */
+const char *sh_render_simd_backend(void);
+
+/* ============================================================================
+ * Span Fill (SIMD-optimized and Scalar Reference)
  * ============================================================================ */
 
 /*
@@ -69,6 +79,12 @@ void sh_fill_span(uint8_t *pixels, int buf_width, int buf_height,
                   int y, int x_start, int x_end, uint32_t color);
 
 /*
+ * Scalar reference implementation of sh_fill_span().
+ */
+void sh_fill_span_scalar(uint8_t *pixels, int buf_width, int buf_height,
+                         int y, int x_start, int x_end, uint32_t color);
+
+/*
  * Fill a horizontal span without bounds checking.
  *
  * Faster version that assumes all coordinates are valid.
@@ -80,6 +96,13 @@ void sh_fill_span(uint8_t *pixels, int buf_width, int buf_height,
  * @param color     Packed RGBA color
  */
 void sh_fill_span_unchecked(uint8_t *row, int x_start, int x_end, uint32_t color);
+
+/*
+ * Scalar reference implementation of sh_fill_span_unchecked().
+ * Also reused as the remainder loop by SIMD paths.
+ */
+void sh_fill_span_unchecked_scalar(uint8_t *row, int x_start, int x_end,
+                                   uint32_t color);
 
 /* ============================================================================
  * Pixel Blending
@@ -156,6 +179,12 @@ void sh_clear_buffer(uint8_t *pixels, int buf_width, int buf_height,
                      uint32_t color);
 
 /*
+ * Scalar reference implementation of sh_clear_buffer().
+ */
+void sh_clear_buffer_scalar(uint8_t *pixels, int buf_width, int buf_height,
+                            uint32_t color);
+
+/*
  * Clear a rectangular region to a solid color.
  *
  * @param pixels    RGBA pixel buffer
@@ -167,6 +196,12 @@ void sh_clear_buffer(uint8_t *pixels, int buf_width, int buf_height,
  */
 void sh_clear_rect(uint8_t *pixels, int buf_width, int buf_height,
                    int x, int y, int w, int h, uint32_t color);
+
+/*
+ * Scalar reference implementation of sh_clear_rect().
+ */
+void sh_clear_rect_scalar(uint8_t *pixels, int buf_width, int buf_height,
+                          int x, int y, int w, int h, uint32_t color);
 
 #ifdef __cplusplus
 }
