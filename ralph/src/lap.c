@@ -1032,11 +1032,13 @@ RalphLapStatus ralph_lap_solve(
         .dense_cost = cost,
         .objective = objective
     };
+    RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+    opts.min_assignments = n;
     RalphLapResult res = {
         .row_sol = row_sol, .col_sol = col_sol,
         .u = u, .v = v, .costs = total_cost
     };
-    return ralph_lap_solve_ex(&prob, NULL, &res, NULL);
+    return ralph_lap_solve_ex(&prob, &opts, &res, NULL);
 }
 
 RalphLapStatus ralph_lap_solve_with_workspace(
@@ -1057,11 +1059,13 @@ RalphLapStatus ralph_lap_solve_with_workspace(
         .dense_cost = cost,
         .objective = objective
     };
+    RalphLapOptions opts = RALPH_LAP_OPTIONS_DEFAULT;
+    opts.min_assignments = n;
     RalphLapResult res = {
         .row_sol = row_sol, .col_sol = col_sol,
         .u = u, .v = v, .costs = total_cost
     };
-    return ralph_lap_solve_ex(&prob, NULL, &res, ws);
+    return ralph_lap_solve_ex(&prob, &opts, &res, ws);
 }
 
 RalphLapStatus ralph_lap_solve_warm(
@@ -3075,7 +3079,7 @@ static RalphLapStatus lap_solve_k_best_internal(
             int valid = 1;
             for (int r = 0; r < n && valid; r++) {
                 int c = node->row_sol[r];
-                if (work_cost[r * n + c] >= RALPH_LAP_INFINITY * 0.5) {
+                if (c < 0 || c >= n || work_cost[r * n + c] >= RALPH_LAP_INFINITY * 0.5) {
                     valid = 0;
                 }
             }
@@ -3182,7 +3186,7 @@ static RalphLapStatus lap_solve_k_best_internal(
                 int valid = 1;
                 for (int r = 0; r < n && valid; r++) {
                     int c = child->row_sol[r];
-                    if (work_cost[r * n + c] >= RALPH_LAP_INFINITY * 0.5) {
+                    if (c < 0 || c >= n || work_cost[r * n + c] >= RALPH_LAP_INFINITY * 0.5) {
                         valid = 0;
                     }
                 }
@@ -3406,6 +3410,136 @@ static double compute_priority_penalty(
     int effective_edges = (max_edges > 0) ? max_edges : ((rows < cols) ? rows : cols);
     double range = max_cost - min_cost;
     return (0.5 * (double)effective_edges + 0.1) * range + 1.0;
+}
+
+/*
+ * Compute maximum feasible bipartite matching cardinality on finite edges
+ * (!is_infinite(cost[i*n + j])), capped early at `cap` (<= min(m, n)).
+ *
+ * Uses greedy initial matching followed by iterative BFS+DFS Hopcroft-Karp
+ * augmenting paths (O(E * sqrt(V)), zero recursion stack risk).
+ * Returns -1 on allocation failure.
+ */
+static int lap_max_feasible_cardinality(
+    int m, int n, const double *cost, int cap
+) {
+    if (cap <= 0 || m <= 0 || n <= 0) return 0;
+
+    int *pair_u = (int *)malloc((size_t)m * sizeof(int));
+    int *pair_v = (int *)malloc((size_t)n * sizeof(int));
+    int *dist   = (int *)malloc((size_t)m * sizeof(int));
+    int *queue  = (int *)malloc((size_t)m * sizeof(int));
+    int *stk_u  = (int *)malloc((size_t)m * sizeof(int));
+    int *stk_j  = (int *)malloc((size_t)m * sizeof(int));
+    int *next_j = (int *)malloc((size_t)m * sizeof(int));
+    if (!pair_u || !pair_v || !dist || !queue || !stk_u || !stk_j || !next_j) {
+        free(pair_u); free(pair_v); free(dist); free(queue);
+        free(stk_u); free(stk_j); free(next_j);
+        return -1;
+    }
+
+    for (int i = 0; i < m; i++) pair_u[i] = -1;
+    for (int j = 0; j < n; j++) pair_v[j] = -1;
+
+    int matching = 0;
+
+    /* Fast greedy initial matching */
+    for (int i = 0; i < m && matching < cap; i++) {
+        const double *row = &cost[(size_t)i * (size_t)n];
+        for (int j = 0; j < n; j++) {
+            if (pair_v[j] < 0 && !is_infinite(row[j])) {
+                pair_u[i] = j;
+                pair_v[j] = i;
+                matching++;
+                break;
+            }
+        }
+    }
+
+    /* Hopcroft-Karp layered augmenting paths until matching == cap or maximal */
+    while (matching < cap) {
+        int qh = 0, qt = 0;
+        int found_free_v = 0;
+        for (int i = 0; i < m; i++) {
+            if (pair_u[i] < 0) {
+                dist[i] = 0;
+                queue[qt++] = i;
+            } else {
+                dist[i] = -1;
+            }
+        }
+
+        while (qh < qt) {
+            int u = queue[qh++];
+            const double *row = &cost[(size_t)u * (size_t)n];
+            for (int v = 0; v < n; v++) {
+                if (is_infinite(row[v])) continue;
+                int u2 = pair_v[v];
+                if (u2 < 0) {
+                    found_free_v = 1;
+                } else if (dist[u2] < 0) {
+                    dist[u2] = dist[u] + 1;
+                    queue[qt++] = u2;
+                }
+            }
+        }
+
+        if (!found_free_v) break;
+
+        for (int i = 0; i < m; i++) next_j[i] = 0;
+
+        int augmented_this_phase = 0;
+        for (int start = 0; start < m && matching < cap; start++) {
+            if (pair_u[start] >= 0) continue;
+
+            /* Iterative DFS along shortest-path DAG */
+            int sp = 0;
+            stk_u[0] = start;
+            stk_j[0] = -1;
+            while (sp >= 0) {
+                int u = stk_u[sp];
+                const double *row = &cost[(size_t)u * (size_t)n];
+                int advanced = 0;
+                while (next_j[u] < n) {
+                    int v = next_j[u]++;
+                    if (is_infinite(row[v])) continue;
+                    int u2 = pair_v[v];
+                    if (u2 < 0) {
+                        /* Augment along stack */
+                        stk_j[sp] = v;
+                        for (int s = sp; s >= 0; s--) {
+                            int uu = stk_u[s];
+                            int vv = stk_j[s];
+                            pair_u[uu] = vv;
+                            pair_v[vv] = uu;
+                        }
+                        matching++;
+                        augmented_this_phase++;
+                        sp = -1;
+                        advanced = 1;
+                        break;
+                    } else if (dist[u2] == dist[u] + 1) {
+                        stk_j[sp] = v;
+                        sp++;
+                        stk_u[sp] = u2;
+                        stk_j[sp] = -1;
+                        advanced = 1;
+                        break;
+                    }
+                }
+                if (!advanced) {
+                    dist[u] = -1;  /* Dead end in this BFS layer */
+                    sp--;
+                }
+            }
+        }
+
+        if (augmented_this_phase == 0) break;
+    }
+
+    free(pair_u); free(pair_v); free(dist); free(queue);
+    free(stk_u); free(stk_j); free(next_j);
+    return matching;
 }
 
 /*
@@ -3697,31 +3831,93 @@ static RalphLapStatus lap_solve_standard_unified(
 
     /* Dispatch based on cost representation and dimensions */
     switch (prob->cost_type) {
-        case RALPH_LAP_COST_DENSE:
-            if (prob->n == prob->m && !(has_cardinality && opts->max_assignments > 0 && opts->max_assignments < prob->n)) {
-                /* Square dense LAP - call internal directly */
-                /* (If max_assignments < n, fall through to rectangular path) */
-                const double *cost = apply_forbidden_dense(prob, opts, ws);
+        case RALPH_LAP_COST_DENSE: {
+            int m = prob->n, n = prob->m;
+            const double *cost = prob->dense_cost;
+            int need_copy = 0;
 
-                /* Apply qualifications if set (requires mutable copy) */
-                if (has_qualifications) {
-                    if (cost == prob->dense_cost) {
-                        int nn = prob->n * prob->n;
-                        memcpy(ws->work_cost, cost, nn * sizeof(double));
+            /* Apply explicit forbidden pairs once up front for both square & rectangular */
+            if (opts && opts->num_forbidden > 0 && ws) {
+                memcpy(ws->work_cost, cost, (size_t)m * (size_t)n * sizeof(double));
+                for (int f = 0; f < opts->num_forbidden; f++) {
+                    int fi = opts->forbidden_rows[f];
+                    int fj = opts->forbidden_cols[f];
+                    if (fi >= 0 && fi < m && fj >= 0 && fj < n) {
+                        ws->work_cost[(size_t)fi * (size_t)n + (size_t)fj] = RALPH_LAP_INFINITY;
                     }
-                    apply_qualifications_dense(prob->n, prob->m, ws->work_cost, opts);
-                    cost = ws->work_cost;
                 }
+                cost = ws->work_cost;
+                need_copy = 1;
+            }
 
-                /* Apply priorities if set (requires mutable copy) */
+            /* Apply qualifications once up front */
+            if (has_qualifications) {
+                if (!need_copy) {
+                    memcpy(ws->work_cost, cost, (size_t)m * (size_t)n * sizeof(double));
+                    need_copy = 1;
+                }
+                apply_qualifications_dense(m, n, ws->work_cost, opts);
+                cost = ws->work_cost;
+            }
+
+            /* Determine requested cardinality cap and exact feasible cardinality.
+             * Semantics: assign r = min(max_feasible_cardinality, requested_max)
+             * valid (finite, non-forbidden, qualified) pairs; return
+             * RALPH_LAP_INFEASIBLE if r < min_assignments. */
+            int natural_max = (m < n) ? m : n;
+            int requested_max = natural_max;
+            if (has_cardinality && opts->max_assignments > 0) {
+                requested_max = opts->max_assignments;
+            }
+
+            int has_infinite = 0;
+            for (size_t idx = 0; idx < (size_t)m * (size_t)n; idx++) {
+                if (is_infinite(cost[idx])) {
+                    has_infinite = 1;
+                    break;
+                }
+            }
+
+            int effective_max = requested_max;
+            if (has_infinite) {
+                int r_max = lap_max_feasible_cardinality(m, n, cost, requested_max);
+                if (r_max < 0) {
+                    status = RALPH_LAP_MEMORY_ERROR;
+                    break;
+                }
+                if (has_cardinality && opts->min_assignments > 0 && r_max < opts->min_assignments) {
+                    status = RALPH_LAP_INFEASIBLE;
+                    break;
+                }
+                effective_max = r_max;
+            }
+
+            /* Zero feasible assignments (and min_assignments == 0): return empty matching */
+            if (effective_max == 0) {
+                for (int i = 0; i < m; i++) result->row_sol[i] = -1;
+                if (result->col_sol) {
+                    for (int j = 0; j < n; j++) result->col_sol[j] = -1;
+                }
+                if (result->u) {
+                    for (int i = 0; i < m; i++) result->u[i] = 0.0;
+                }
+                if (result->v) {
+                    for (int j = 0; j < n; j++) result->v[j] = 0.0;
+                }
+                if (cost_ptr) *cost_ptr = 0.0;
+                status = RALPH_LAP_SUCCESS;
+                break;
+            }
+
+            if (m == n && effective_max == n) {
+                /* Square dense LAP with guaranteed perfect finite matching */
                 if (has_priorities) {
-                    /* If previous steps didn't copy, we need to copy now */
-                    if (cost == prob->dense_cost) {
-                        int nn = prob->n * prob->n;
-                        memcpy(ws->work_cost, cost, nn * sizeof(double));
+                    if (!need_copy) {
+                        memcpy(ws->work_cost, cost, (size_t)n * (size_t)n * sizeof(double));
+                        need_copy = 1;
                     }
                     apply_priorities_dense(
-                        prob->n, prob->m, prob->n, prob->n, ws->work_cost,
+                        m, n, n, n, ws->work_cost,
                         opts->row_priorities, opts->num_row_priorities,
                         opts->col_priorities, opts->num_col_priorities,
                         prob->objective
@@ -3729,31 +3925,25 @@ static RalphLapStatus lap_solve_standard_unified(
                     cost = ws->work_cost;
                 }
 
-                /* Handle trivial case */
-                if (prob->n == 1) {
+                /* Handle trivial 1x1 case (guaranteed finite since effective_max == 1) */
+                if (n == 1) {
                     result->row_sol[0] = 0;
                     if (result->col_sol) result->col_sol[0] = 0;
                     if (result->u) result->u[0] = cost[0];
                     if (result->v) result->v[0] = 0.0;
-                    if (result->costs) {
-                        result->costs[0] = (has_priorities && !is_infinite(cost[0]))
-                                           ? prob->dense_cost[0] : cost[0];
-                    }
+                    if (result->costs) result->costs[0] = prob->dense_cost[0];
                     status = RALPH_LAP_SUCCESS;
                 } else {
-                    /* Check if warm start is requested and applicable */
                     if (opts && opts->warm_start && ws &&
-                        ws->warm_start_valid && ws->warm_start_n == prob->n) {
-                        /* Use warm start path */
+                        ws->warm_start_valid && ws->warm_start_n == n) {
                         status = ralph_lap_solve_warm(
-                            prob->n, cost, prob->objective,
+                            n, cost, prob->objective,
                             result->row_sol, result->col_sol,
                             result->u, result->v, cost_ptr, ws, 1
                         );
                     } else {
-                        /* Cold start - call internal function directly */
                         status = lap_solve_internal(
-                            prob->n, cost, prob->objective,
+                            n, cost, prob->objective,
                             result->row_sol, result->col_sol,
                             result->u, result->v, cost_ptr, ws
                         );
@@ -3762,56 +3952,20 @@ static RalphLapStatus lap_solve_standard_unified(
                     /* Recalculate actual cost using original costs (not transformed) */
                     if (status == RALPH_LAP_SUCCESS && has_priorities && cost_ptr) {
                         double actual = 0;
-                        for (int i = 0; i < prob->n; i++) {
+                        for (int i = 0; i < m; i++) {
                             int j = result->row_sol[i];
-                            if (j >= 0 && j < prob->m) {
-                                actual += prob->dense_cost[i * prob->m + j];
+                            if (j >= 0 && j < n) {
+                                actual += prob->dense_cost[(size_t)i * (size_t)n + (size_t)j];
                             }
                         }
                         *cost_ptr = actual;
                     }
                 }
             } else {
-                /* Rectangular dense LAP (or square with max_assignments) */
-                int m = prob->n, n = prob->m;
-                const double *cost = prob->dense_cost;
-                int need_copy = 0;
-
-                /* Apply forbidden if needed */
-                if (opts && opts->num_forbidden > 0 && ws) {
-                    int mn = m * n;
-                    memcpy(ws->work_cost, cost, mn * sizeof(double));
-                    for (int f = 0; f < opts->num_forbidden; f++) {
-                        int i = opts->forbidden_rows[f];
-                        int j = opts->forbidden_cols[f];
-                        if (i >= 0 && i < m && j >= 0 && j < n) {
-                            ws->work_cost[i * n + j] = RALPH_LAP_INFINITY;
-                        }
-                    }
-                    cost = ws->work_cost;
-                    need_copy = 1;
-                }
-
-                /* Apply qualifications if needed */
-                if (has_qualifications) {
-                    if (!need_copy) {
-                        int mn = m * n;
-                        memcpy(ws->work_cost, cost, mn * sizeof(double));
-                        need_copy = 1;
-                    }
-                    apply_qualifications_dense(m, n, ws->work_cost, opts);
-                    cost = ws->work_cost;
-                }
-
-                /* Compute padding size with cardinality bounds */
-                int natural_max = (m < n) ? m : n;
-                int effective_max = natural_max;
-                if (has_cardinality && opts->max_assignments > 0) {
-                    effective_max = opts->max_assignments;
-                }
+                /* Rectangular dense LAP (or partial matching with effective_max < min(m, n)) */
                 int cardinality_excess = natural_max - effective_max;
 
-                /* k = max(m, n) + excess for cardinality limiting */
+                /* k = max(m, n) + (min(m, n) - effective_max) = m + n - effective_max */
                 int k = (m > n) ? m : n;
                 k += cardinality_excess;
 
@@ -3836,15 +3990,18 @@ static RalphLapStatus lap_solve_standard_unified(
                      * of dummy-to-dummy edges [i >= m, j >= n]. Forbidding
                      * dummy-to-dummy edges forces d = 0 -> r = effective_max
                      * unconditionally (including negative costs, MAXIMIZE, and
-                     * priority penalties with p >= 6). */
+                     * priority penalties with p >= 6). Because effective_max
+                     * was capped at lap_max_feasible_cardinality(), a finite
+                     * matching of size effective_max is guaranteed to exist. */
                     for (int i = 0; i < k; i++) {
                         for (int j = 0; j < k; j++) {
                             if (i < m && j < n) {
-                                padded_cost[i * k + j] = cost[i * n + j];
+                                padded_cost[(size_t)i * (size_t)k + (size_t)j] =
+                                    cost[(size_t)i * (size_t)n + (size_t)j];
                             } else if (i >= m && j >= n) {
-                                padded_cost[i * k + j] = RALPH_LAP_INFINITY;
+                                padded_cost[(size_t)i * (size_t)k + (size_t)j] = RALPH_LAP_INFINITY;
                             } else {
-                                padded_cost[i * k + j] = 0.0;
+                                padded_cost[(size_t)i * (size_t)k + (size_t)j] = 0.0;
                             }
                         }
                     }
@@ -3888,50 +4045,9 @@ static RalphLapStatus lap_solve_standard_unified(
                                 double actual = 0;
                                 for (int i = 0; i < m; i++) {
                                     int j = result->row_sol[i];
-                                    if (j >= 0) actual += prob->dense_cost[i * n + j];
+                                    if (j >= 0) actual += prob->dense_cost[(size_t)i * (size_t)n + (size_t)j];
                                 }
                                 *cost_ptr = actual;
-                            }
-
-                            /* Check min_assignments constraint.
-                             * Count only valid assignments:
-                             * - Column in range [0, n)
-                             * - Original cost is finite (not INFINITY/forbidden)
-                             * - Row is qualified for column (if qualifications set)
-                             */
-                            if (has_cardinality && opts->min_assignments > 0) {
-                                int real_count = 0;
-                                for (int i = 0; i < m; i++) {
-                                    int j = result->row_sol[i];
-                                    if (j >= 0 && j < n) {
-                                        double c = prob->dense_cost[i * n + j];
-                                        if (c < RALPH_LAP_INFINITY * 0.5) {
-                                            /* Check qualification if applicable */
-                                            int qualified = 1;
-                                            if (has_qualifications) {
-                                                for (int q = 0; q < opts->num_qual_cols; q++) {
-                                                    if (opts->qual_col_idx[q] == j) {
-                                                        /* This column has qualifications - check if row i is qualified */
-                                                        qualified = 0;
-                                                        int start = opts->qual_row_ptr[q];
-                                                        int end = opts->qual_row_ptr[q + 1];
-                                                        for (int kk = start; kk < end; kk++) {
-                                                            if (opts->qual_rows[kk] == i) {
-                                                                qualified = 1;
-                                                                break;
-                                                            }
-                                                        }
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if (qualified) real_count++;
-                                        }
-                                    }
-                                }
-                                if (real_count < opts->min_assignments) {
-                                    status = RALPH_LAP_INFEASIBLE;
-                                }
                             }
                         }
 
@@ -3942,6 +4058,7 @@ static RalphLapStatus lap_solve_standard_unified(
                 }
             }
             break;
+        }
 
         case RALPH_LAP_COST_SPARSE:
             /* Sparse LAP - call the sparse solver */

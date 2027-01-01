@@ -720,15 +720,17 @@ typedef struct {
 
     /* Cardinality bounds for assignment count.
      *
-     * Controls how many real pairs are matched in rectangular problems.
-     * - min_assignments: At least this many pairs must be assigned.
-     *   If fewer are possible, returns RALPH_LAP_INFEASIBLE.
-     * - max_assignments: At most this many pairs can be assigned.
-     *   Excess rows/columns go unassigned even if feasible.
-     *
-     * When max_assignments < min(m,n), priorities determine which
-     * rows/columns get assigned. If no priorities, cost optimization
-     * chooses which pairs minimize total cost.
+     * Controls how many valid (finite, non-forbidden, qualified) real pairs
+     * are matched. The solver maximizes valid cardinality up to
+     * min(max_feasible_cardinality, effective_max), then maximizes priority
+     * sum (if priorities are set), then optimizes real cost:
+     * - min_assignments: At least this many valid pairs must be assigned.
+     *   If max_feasible_cardinality < min_assignments, returns
+     *   RALPH_LAP_INFEASIBLE (for both square and rectangular problems).
+     * - max_assignments: Upper bound on assigned pairs (0 = min(m, n)).
+     *   Excess rows/columns go unassigned even if feasible; if fewer than
+     *   max_assignments valid pairs exist (and >= min_assignments), assigns
+     *   the maximum feasible valid matching without using forbidden edges.
      */
     int min_assignments;            /* 0 = no minimum (default) */
     int max_assignments;            /* 0 = no limit (default), uses min(m,n) */
