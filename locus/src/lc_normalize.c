@@ -168,6 +168,10 @@ int lc_is_alnum(const uint8_t *str)
     if (cp >= 0x0100 && cp <= 0x017F) {
         return len;
     }
+    /* German capital sharp S (ẞ, U+1E9E) */
+    if (cp == 0x1E9E) {
+        return len;
+    }
 
     /* Cyrillic */
     if (cp >= 0x0400 && cp <= 0x04FF) {
@@ -228,6 +232,17 @@ int lc_char_to_lower(const uint8_t *input, uint8_t *output)
         return utf8_encode(cp + 0x20, output);
     }
 
+    /* Turkish İ (U+0130) → i (must precede Latin Extended-A range) */
+    if (cp == 0x0130) {
+        output[0] = 'i';
+        return 1;
+    }
+
+    /* German capital sharp S (ẞ, U+1E9E) → ß (U+00DF) */
+    if (cp == 0x1E9E) {
+        return utf8_encode(0x00DF, output);
+    }
+
     /* Latin Extended-A uppercase */
     if (cp >= 0x0100 && cp <= 0x0137) {
         /* Even codepoints are uppercase */
@@ -259,11 +274,6 @@ int lc_char_to_lower(const uint8_t *input, uint8_t *output)
     }
 
     /* German ß remains ß (already lowercase) */
-    /* Turkish İ (U+0130) → i (special case) */
-    if (cp == 0x0130) {
-        output[0] = 'i';
-        return 1;
-    }
 
     /* No transformation needed, copy as-is */
     memcpy(output, input, len);
@@ -282,6 +292,19 @@ int lc_char_to_base(const uint8_t *input, uint8_t *output)
         return 1;
     }
 
+    /* Special-case expansions/mappings that must precede table lookups:
+     * - German ß (U+00DF) / ẞ (U+1E9E) → ss (so Straße and Strasse match)
+     * - Turkish ı (U+0131) / İ (U+0130) → i */
+    if (cp == 0x00DF || cp == 0x1E9E) {
+        output[0] = 's';
+        output[1] = 's';
+        return 2;
+    }
+    if (cp == 0x0131 || cp == 0x0130) {
+        output[0] = 'i';
+        return 1;
+    }
+
     /* Latin-1 Supplement (U+00C0-U+00FF) */
     if (cp >= 0x00C0 && cp <= 0x00FF) {
         char base = latin1_map[cp - 0x00C0];
@@ -295,25 +318,6 @@ int lc_char_to_base(const uint8_t *input, uint8_t *output)
     if (cp >= 0x0100 && cp <= 0x017F) {
         char base = latin_ext_a[cp - 0x0100];
         output[0] = (uint8_t)base;
-        return 1;
-    }
-
-    /* German ß → ss */
-    if (cp == 0x00DF) {
-        output[0] = 's';
-        output[1] = 's';
-        return 2;
-    }
-
-    /* Turkish ı (U+0131) → i */
-    if (cp == 0x0131) {
-        output[0] = 'i';
-        return 1;
-    }
-
-    /* Turkish İ (U+0130) → i */
-    if (cp == 0x0130) {
-        output[0] = 'i';
         return 1;
     }
 

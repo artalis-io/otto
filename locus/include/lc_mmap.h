@@ -24,6 +24,7 @@ extern "C" {
  * ============================================================================ */
 
 #define LC_BINARY_VERSION_V4 4
+#define LC_BINARY_VERSION_V5 5
 #define LC_MMAP_NULL_OFFSET 0xFFFFFFFF
 
 /* These describe the on-disk index. MSVC has no packing attribute, so the
@@ -34,7 +35,7 @@ extern "C" {
   #pragma pack(push, 1)
 #endif
 
-/* Header - 96 bytes (extended from v3's 64 bytes) */
+/* Header - 88 bytes packed (extended from v3's 64 bytes) */
 typedef struct SH_PACKED {
     uint32_t magic;
     uint32_t version;
