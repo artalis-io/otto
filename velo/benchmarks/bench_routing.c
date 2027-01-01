@@ -7,28 +7,15 @@
 #include "velo.h"
 #include "vl_route.h"
 #include "vl_graph.h"
+#include "sh_pal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <math.h>
 
-#ifdef _WIN32
-#include <windows.h>
 static double get_time_ms(void) {
-    LARGE_INTEGER freq, count;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&count);
-    return (double)count.QuadPart * 1000.0 / (double)freq.QuadPart;
+    return (double)sh_monotonic_ns() * 1e-6;
 }
-#else
-#include <sys/time.h>
-static double get_time_ms(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec * 1000.0 + tv.tv_usec / 1000.0;
-}
-#endif
 
 /* ============================================================================
  * Generate Test Graph
@@ -175,6 +162,9 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
     printf("%-20s %12s %12s %12s\n",
            "-------------------", "------------", "------------", "------------");
 
+    int have_ref_distance = 0;
+    double ref_distance = 0.0;
+
     for (int a = 0; a < num_algos; a++) {
         VLRouteOptions opts;
         vl_default_options(&opts);
@@ -182,9 +172,10 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
         opts.weight = VL_WEIGHT_DISTANCE;
         opts.include_geometry = 0;
 
-        double total_time = 0;
+        double total_time = 0.0;
         uint32_t total_nodes = 0;
-        double distance = 0;
+        double distance = 0.0;
+        int success_count = 0;
 
         for (int i = 0; i < iterations; i++) {
             VLRoute route;
@@ -196,6 +187,7 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
                 total_time += (end - start);
                 total_nodes += route.nodes_explored;
                 distance = route.distance_m;
+                success_count++;
                 vl_free_route(&route);
             } else {
                 printf("%-20s FAILED: %s\n", algorithms[a].name, vl_status_string(status));
@@ -203,11 +195,21 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
             }
         }
 
-        double avg_time = total_time / iterations;
-        uint32_t avg_nodes = total_nodes / (uint32_t)iterations;
+        if (success_count > 0) {
+            double avg_time = total_time / (double)success_count;
+            uint32_t avg_nodes = total_nodes / (uint32_t)success_count;
 
-        printf("%-20s %12.3f %12u %12.0f\n",
-               algorithms[a].name, avg_time, avg_nodes, distance);
+            printf("%-20s %12.3f %12u %12.0f\n",
+                   algorithms[a].name, avg_time, avg_nodes, distance);
+
+            if (!have_ref_distance) {
+                have_ref_distance = 1;
+                ref_distance = distance;
+            } else if (fabs(distance - ref_distance) > 1.0) {
+                printf("  WARNING: distance mismatch for %s: got %.0f expected %.0f\n",
+                       algorithms[a].name, distance, ref_distance);
+            }
+        }
     }
 
     /* Also test bucket heap Dijkstra */
@@ -217,9 +219,10 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
         opts.weight = VL_WEIGHT_DISTANCE;
         opts.include_geometry = 0;
 
-        double total_time = 0;
+        double total_time = 0.0;
         uint32_t total_nodes = 0;
-        double distance = 0;
+        double distance = 0.0;
+        int success_count = 0;
 
         for (int i = 0; i < iterations; i++) {
             VLRoute route;
@@ -231,6 +234,7 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
                 total_time += (end - start);
                 total_nodes += route.nodes_explored;
                 distance = route.distance_m;
+                success_count++;
                 vl_free_route(&route);
             } else {
                 printf("%-20s FAILED: %s\n", "Dijkstra Bucket", vl_status_string(status));
@@ -238,11 +242,18 @@ static void run_benchmark(VLGraph *graph, const char *graph_name,
             }
         }
 
-        double avg_time = total_time / iterations;
-        uint32_t avg_nodes = total_nodes / (uint32_t)iterations;
+        if (success_count > 0) {
+            double avg_time = total_time / (double)success_count;
+            uint32_t avg_nodes = total_nodes / (uint32_t)success_count;
 
-        printf("%-20s %12.3f %12u %12.0f\n",
-               "Dijkstra Bucket ", avg_time, avg_nodes, distance);
+            printf("%-20s %12.3f %12u %12.0f\n",
+                   "Dijkstra Bucket ", avg_time, avg_nodes, distance);
+
+            if (have_ref_distance && fabs(distance - ref_distance) > 1.0) {
+                printf("  WARNING: distance mismatch for Dijkstra Bucket: got %.0f expected %.0f\n",
+                       distance, ref_distance);
+            }
+        }
     }
 }
 
@@ -464,44 +475,55 @@ int main(int argc, char *argv[])
 
                         /* Standard A* */
                         opts.algorithm = VL_ALGORITHM_ASTAR_BIDIR;
-                        double astar_time = 0;
-                        double distance = 0;
+                        double astar_time = 0.0;
+                        double distance = 0.0;
+                        int astar_success = 0;
                         for (int i = 0; i < routes[r].iterations; i++) {
                             VLRoute route;
                             double start = get_time_ms();
                             VLStatus status = vl_route(real_graph, source, target, &opts, &route);
-                            astar_time += get_time_ms() - start;
+                            double elapsed = get_time_ms() - start;
                             if (status == VL_OK) {
+                                astar_time += elapsed;
                                 distance = route.distance_m;
+                                astar_success++;
                                 vl_free_route(&route);
                             }
                         }
-                        astar_time /= routes[r].iterations;
+                        if (astar_success > 0) astar_time /= (double)astar_success;
 
                         /* ALT */
-                        double alt_time = 0;
-                        double alt_distance = 0;
+                        double alt_time = 0.0;
+                        double alt_distance = 0.0;
+                        int alt_success = 0;
                         for (int i = 0; i < routes[r].iterations; i++) {
                             VLRoute route;
                             double start = get_time_ms();
                             VLStatus status = vl_route_astar_landmarks(
                                 real_graph, landmarks, source, target, &opts, &route);
-                            alt_time += get_time_ms() - start;
+                            double elapsed = get_time_ms() - start;
                             if (status == VL_OK) {
+                                alt_time += elapsed;
                                 alt_distance = route.distance_m;
+                                alt_success++;
                                 vl_free_route(&route);
                             }
                         }
-                        alt_time /= routes[r].iterations;
+                        if (alt_success > 0) alt_time /= (double)alt_success;
 
-                        double speedup = astar_time / alt_time;
-                        printf("%-25s %8.1f %8.1f %11.2fx %12.0f\n",
-                               routes[r].name, astar_time, alt_time, speedup, distance);
+                        if (astar_success > 0 && alt_success > 0) {
+                            double speedup = (alt_time > 0.0) ? (astar_time / alt_time) : 0.0;
+                            printf("%-25s %8.1f %8.1f %11.2fx %12.0f\n",
+                                   routes[r].name, astar_time, alt_time, speedup, distance);
 
-                        /* Verify distances match */
-                        if (fabs(distance - alt_distance) > 1.0) {
-                            printf("  WARNING: distance mismatch! A*=%.0f ALT=%.0f\n",
-                                   distance, alt_distance);
+                            /* Verify distances match */
+                            if (fabs(distance - alt_distance) > 1.0) {
+                                printf("  WARNING: distance mismatch! A*=%.0f ALT=%.0f\n",
+                                       distance, alt_distance);
+                            }
+                        } else {
+                            printf("%-25s %8s %8s %12s %12s\n",
+                                   routes[r].name, "FAIL", "FAIL", "-", "-");
                         }
                     }
 
@@ -529,38 +551,60 @@ int main(int argc, char *argv[])
                         source = vl_graph_nearest_node(real_graph, routes[r].origin);
                         target = vl_graph_nearest_node(real_graph, routes[r].dest);
 
-                        double times[5];
-                        double dists[5];
+                        double times[5] = {0};
+                        double dists[5] = {0};
+                        int ok[5] = {0};
 
                         for (int e = 0; e < num_eps; e++) {
                             opts.epsilon = epsilons[e];
 
-                            double total_time = 0;
-                            double dist = 0;
+                            double total_time = 0.0;
+                            double dist = 0.0;
+                            int success_count = 0;
                             for (int i = 0; i < routes[r].iterations; i++) {
                                 VLRoute route;
                                 double start = get_time_ms();
-                                vl_route_astar_landmarks(real_graph, landmarks, source, target, &opts, &route);
-                                total_time += get_time_ms() - start;
-                                dist = route.distance_m;
-                                vl_free_route(&route);
+                                VLStatus status = vl_route_astar_landmarks(
+                                    real_graph, landmarks, source, target, &opts, &route);
+                                double elapsed = get_time_ms() - start;
+                                if (status == VL_OK) {
+                                    total_time += elapsed;
+                                    dist = route.distance_m;
+                                    success_count++;
+                                    vl_free_route(&route);
+                                }
                             }
-                            times[e] = total_time / routes[r].iterations;
-                            dists[e] = dist;
+                            if (success_count > 0) {
+                                times[e] = total_time / (double)success_count;
+                                dists[e] = dist;
+                                ok[e] = 1;
+                            }
                         }
 
                         printf("%s:\n", routes[r].name);
                         printf("  %-20s", "Time (ms)");
                         for (int e = 0; e < num_eps; e++) {
-                            printf(" %8.1f", times[e]);
+                            if (ok[e]) printf(" %8.1f", times[e]);
+                            else printf(" %8s", "FAIL");
                         }
-                        printf("  (%.0f%% speedup)\n", 100.0 * (times[0] - times[num_eps-1]) / times[0]);
+                        if (ok[0] && ok[num_eps - 1] && times[0] > 0.0) {
+                            printf("  (%.0f%% speedup)\n",
+                                   100.0 * (times[0] - times[num_eps - 1]) / times[0]);
+                        } else {
+                            printf("  (N/A)\n");
+                        }
 
                         printf("  %-20s", "Distance (km)");
                         for (int e = 0; e < num_eps; e++) {
-                            printf(" %8.1f", dists[e] / 1000.0);
+                            if (ok[e]) printf(" %8.1f", dists[e] / 1000.0);
+                            else printf(" %8s", "FAIL");
                         }
-                        printf("  (%.1f%% longer)\n\n", 100.0 * (dists[num_eps-1] - dists[0]) / dists[0]);
+                        if (ok[0] && ok[num_eps - 1] && dists[0] > 0.0) {
+                            printf("  (%.1f%% longer)\n\n",
+                                   100.0 * (dists[num_eps - 1] - dists[0]) / dists[0]);
+                        } else {
+                            printf("  (N/A)\n\n");
+                        }
                     }
 
                     printf("\nNote: epsilon=0 is optimal. Higher epsilon = faster but longer routes.\n");

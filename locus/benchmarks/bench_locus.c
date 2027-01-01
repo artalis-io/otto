@@ -16,10 +16,12 @@
  */
 
 #include "locus.h"
+#include "sh_pal.h"
+#include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <math.h>
 #include <sys/resource.h>
 
@@ -30,52 +32,55 @@
 typedef struct {
     double min;
     double max;
-    double sum;
-    double sum_sq;
+    double mean;
+    double m2;
     int count;
 } BenchStats;
 
 static void stats_init(BenchStats *s) {
-    s->min = 1e9;
-    s->max = 0;
-    s->sum = 0;
-    s->sum_sq = 0;
+    s->min = 1e18;
+    s->max = 0.0;
+    s->mean = 0.0;
+    s->m2 = 0.0;
     s->count = 0;
 }
 
 static void stats_add(BenchStats *s, double value) {
-    if (value < s->min) s->min = value;
-    if (value > s->max) s->max = value;
-    s->sum += value;
-    s->sum_sq += value * value;
+    if (s->count == 0 || value < s->min) s->min = value;
+    if (s->count == 0 || value > s->max) s->max = value;
     s->count++;
+    double delta = value - s->mean;
+    s->mean += delta / (double)s->count;
+    double delta2 = value - s->mean;
+    s->m2 += delta * delta2;
 }
 
 static double stats_mean(const BenchStats *s) {
-    return s->count > 0 ? s->sum / s->count : 0;
+    return s->count > 0 ? s->mean : 0.0;
 }
 
 static double stats_stddev(const BenchStats *s) {
-    if (s->count < 2) return 0;
-    double mean = stats_mean(s);
-    double variance = (s->sum_sq / s->count) - (mean * mean);
-    return variance > 0 ? sqrt(variance) : 0;
+    if (s->count < 2) return 0.0;
+    double variance = s->m2 / (double)(s->count - 1);
+    return variance > 0.0 ? sqrt(variance) : 0.0;
 }
 
 static double get_time_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1e6 + ts.tv_nsec / 1000.0;
+    return (double)sh_monotonic_ns() * 1e-3;
 }
 
 static double get_time_ms(void) {
-    return get_time_us() / 1000.0;
+    return (double)sh_monotonic_ns() * 1e-6;
 }
 
 static size_t get_memory_kb(void) {
     struct rusage usage;
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return (size_t)usage.ru_maxrss / 1024;
+#else
     return (size_t)usage.ru_maxrss;
+#endif
 }
 
 /* ============================================================================
@@ -203,42 +208,99 @@ static const double miss_coords[][2] = {
  * Benchmark Functions
  * ============================================================================ */
 
+static uint64_t fold_norm_bytes(uint64_t checksum, const char *buf, size_t len) {
+    checksum = (checksum * 1315423911ULL) ^ (uint64_t)len;
+    for (size_t i = 0; i < len; i++) {
+        checksum = (checksum * 1099511628211ULL) ^ (uint64_t)(unsigned char)buf[i];
+    }
+    return checksum;
+}
+
 static void bench_normalization(int iterations) {
     printf("\n=== Text Normalization ===\n");
 
     char buffer[256];
+    const int batch_reps = 64;
+    int num_batches = (iterations + batch_reps - 1) / batch_reps;
+    if (num_batches < 20) num_batches = 20;
 
-    /* ASCII normalization */
-    stats_init(&results.normalize_ascii);
-    for (int iter = 0; iter < iterations; iter++) {
+    /* Warmup */
+    uint64_t warmup_sink = 0;
+    for (int r = 0; r < batch_reps; r++) {
         for (size_t i = 0; i < NORMALIZE_ASCII_COUNT; i++) {
-            double start = get_time_us();
-            lc_normalize_to(normalize_ascii[i], buffer, sizeof(buffer));
-            double elapsed = get_time_us() - start;
-            stats_add(&results.normalize_ascii, elapsed);
+            size_t n = lc_normalize_to(normalize_ascii[i], buffer, sizeof(buffer));
+            warmup_sink = fold_norm_bytes(warmup_sink, buffer, n);
+        }
+        for (size_t i = 0; i < NORMALIZE_UNICODE_COUNT; i++) {
+            size_t n = lc_normalize_to(normalize_unicode[i], buffer, sizeof(buffer));
+            warmup_sink = fold_norm_bytes(warmup_sink, buffer, n);
         }
     }
-    printf("  ASCII:   %.3f µs (min=%.3f, max=%.3f, stddev=%.3f)\n",
+
+    /* ASCII normalization (batched to eliminate per-call timer overhead and DCE) */
+    stats_init(&results.normalize_ascii);
+    uint64_t ascii_checksum = 0;
+    int ascii_invalid = 0;
+    const size_t ascii_batch_calls = (size_t)batch_reps * NORMALIZE_ASCII_COUNT;
+
+    for (int b = 0; b < num_batches; b++) {
+        uint64_t start_ns = sh_monotonic_ns();
+        for (int r = 0; r < batch_reps; r++) {
+            for (size_t i = 0; i < NORMALIZE_ASCII_COUNT; i++) {
+                size_t n = lc_normalize_to(normalize_ascii[i], buffer, sizeof(buffer));
+                if (n == 0 || n >= sizeof(buffer) || buffer[n] != '\0') {
+                    ascii_invalid++;
+                }
+                ascii_checksum = fold_norm_bytes(ascii_checksum, buffer, n);
+            }
+        }
+        uint64_t elapsed_ns = sh_monotonic_ns() - start_ns;
+        double per_call_us = ((double)elapsed_ns * 1e-3) / (double)ascii_batch_calls;
+        stats_add(&results.normalize_ascii, per_call_us);
+    }
+    printf("  ASCII:   %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, checksum=0x%016" PRIx64 ")\n",
            stats_mean(&results.normalize_ascii),
            results.normalize_ascii.min,
            results.normalize_ascii.max,
-           stats_stddev(&results.normalize_ascii));
-
-    /* Unicode normalization */
-    stats_init(&results.normalize_unicode);
-    for (int iter = 0; iter < iterations; iter++) {
-        for (size_t i = 0; i < NORMALIZE_UNICODE_COUNT; i++) {
-            double start = get_time_us();
-            lc_normalize_to(normalize_unicode[i], buffer, sizeof(buffer));
-            double elapsed = get_time_us() - start;
-            stats_add(&results.normalize_unicode, elapsed);
-        }
+           stats_stddev(&results.normalize_ascii),
+           ascii_checksum);
+    if (ascii_invalid > 0) {
+        fprintf(stderr, "  ERROR: %d invalid ASCII normalization outputs\n", ascii_invalid);
     }
-    printf("  Unicode: %.3f µs (min=%.3f, max=%.3f, stddev=%.3f)\n",
+
+    /* Unicode normalization (batched) */
+    stats_init(&results.normalize_unicode);
+    uint64_t unicode_checksum = 0;
+    int unicode_invalid = 0;
+    const size_t unicode_batch_calls = (size_t)batch_reps * NORMALIZE_UNICODE_COUNT;
+
+    for (int b = 0; b < num_batches; b++) {
+        uint64_t start_ns = sh_monotonic_ns();
+        for (int r = 0; r < batch_reps; r++) {
+            for (size_t i = 0; i < NORMALIZE_UNICODE_COUNT; i++) {
+                size_t n = lc_normalize_to(normalize_unicode[i], buffer, sizeof(buffer));
+                if (n == 0 || n >= sizeof(buffer) || buffer[n] != '\0') {
+                    unicode_invalid++;
+                }
+                unicode_checksum = fold_norm_bytes(unicode_checksum, buffer, n);
+            }
+        }
+        uint64_t elapsed_ns = sh_monotonic_ns() - start_ns;
+        double per_call_us = ((double)elapsed_ns * 1e-3) / (double)unicode_batch_calls;
+        stats_add(&results.normalize_unicode, per_call_us);
+    }
+    printf("  Unicode: %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, checksum=0x%016" PRIx64 ")\n",
            stats_mean(&results.normalize_unicode),
            results.normalize_unicode.min,
            results.normalize_unicode.max,
-           stats_stddev(&results.normalize_unicode));
+           stats_stddev(&results.normalize_unicode),
+           unicode_checksum);
+    if (unicode_invalid > 0) {
+        fprintf(stderr, "  ERROR: %d invalid Unicode normalization outputs\n", unicode_invalid);
+    }
+    if (warmup_sink == 0 && ascii_checksum == 0 && unicode_checksum == 0) {
+        fprintf(stderr, "  WARNING: zero normalization checksum\n");
+    }
 }
 
 static void bench_search(LCIndex *index, const char **queries, size_t query_count,
@@ -249,62 +311,88 @@ static void bench_search(LCIndex *index, const char **queries, size_t query_coun
     opts.fuzzy = fuzzy;
 
     stats_init(stats);
+    size_t total_hits = 0;
+    int error_count = 0;
 
     for (int iter = 0; iter < iterations; iter++) {
         for (size_t i = 0; i < query_count; i++) {
             double start = get_time_us();
             LCSearchResult result;
-            lc_search(index, queries[i], &opts, &result);
+            memset(&result, 0, sizeof(result));
+            LCStatus status = lc_search(index, queries[i], &opts, &result);
             double elapsed = get_time_us() - start;
-            stats_add(stats, elapsed);
-            lc_search_result_free(&result);
+            if (status == LC_OK) {
+                stats_add(stats, elapsed);
+                total_hits += result.num_results;
+                lc_search_result_free(&result);
+            } else {
+                error_count++;
+            }
         }
     }
 
-    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d)\n",
-           label, stats_mean(stats), stats->min, stats->max,
-           stats_stddev(stats), stats->count);
+    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d, hits=%zu, errors=%d)\n",
+           label, stats_mean(stats), stats->count > 0 ? stats->min : 0.0,
+           stats->max, stats_stddev(stats), stats->count, total_hits, error_count);
 }
 
 static void bench_autocomplete(LCIndex *index, const char **prefixes, size_t prefix_count,
                                BenchStats *stats, const char *label, int iterations) {
     stats_init(stats);
+    size_t total_hits = 0;
+    int error_count = 0;
 
     for (int iter = 0; iter < iterations; iter++) {
         for (size_t i = 0; i < prefix_count; i++) {
             double start = get_time_us();
             LCSearchResult result;
-            lc_autocomplete(index, prefixes[i], 10, &result);
+            memset(&result, 0, sizeof(result));
+            LCStatus status = lc_autocomplete(index, prefixes[i], 10, &result);
             double elapsed = get_time_us() - start;
-            stats_add(stats, elapsed);
-            lc_search_result_free(&result);
+            if (status == LC_OK) {
+                stats_add(stats, elapsed);
+                total_hits += result.num_results;
+                lc_search_result_free(&result);
+            } else {
+                error_count++;
+            }
         }
     }
 
-    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d)\n",
-           label, stats_mean(stats), stats->min, stats->max,
-           stats_stddev(stats), stats->count);
+    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d, hits=%zu, errors=%d)\n",
+           label, stats_mean(stats), stats->count > 0 ? stats->min : 0.0,
+           stats->max, stats_stddev(stats), stats->count, total_hits, error_count);
 }
 
 static void bench_reverse(LCIndex *index, const double coords[][2], size_t coord_count,
                           BenchStats *stats, const char *label, int iterations) {
     stats_init(stats);
+    size_t total_hits = 0;
+    int error_count = 0;
 
     for (int iter = 0; iter < iterations; iter++) {
         for (size_t i = 0; i < coord_count; i++) {
             SHCoord coord = {.lat = coords[i][0], .lon = coords[i][1]};
             double start = get_time_us();
             LCReverseResult result;
-            lc_reverse(index, coord, NULL, &result);
+            memset(&result, 0, sizeof(result));
+            LCStatus status = lc_reverse(index, coord, NULL, &result);
             double elapsed = get_time_us() - start;
-            stats_add(stats, elapsed);
-            lc_reverse_result_free(&result);
+            if (status == LC_OK) {
+                stats_add(stats, elapsed);
+                if (result.place || result.street || result.address || result.poi) {
+                    total_hits++;
+                }
+                lc_reverse_result_free(&result);
+            } else {
+                error_count++;
+            }
         }
     }
 
-    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d)\n",
-           label, stats_mean(stats), stats->min, stats->max,
-           stats_stddev(stats), stats->count);
+    printf("  %-12s %.3f µs (min=%.3f, max=%.3f, stddev=%.3f, n=%d, hits=%zu, errors=%d)\n",
+           label, stats_mean(stats), stats->count > 0 ? stats->min : 0.0,
+           stats->max, stats_stddev(stats), stats->count, total_hits, error_count);
 }
 
 static void bench_binary_index(LCIndex *index, const char *tmp_path) {
@@ -333,9 +421,10 @@ static void bench_binary_index(LCIndex *index, const char *tmp_path) {
         results.binary_load_ms = get_time_ms() - start;
 
         if (loaded) {
+            double speedup = (results.binary_load_ms > 0.0)
+                ? (results.pbf_load_ms / results.binary_load_ms) : 0.0;
             printf("  Load:    %.2f ms (%.1fx vs PBF)\n",
-                   results.binary_load_ms,
-                   results.pbf_load_ms / results.binary_load_ms);
+                   results.binary_load_ms, speedup);
             lc_index_free(loaded);
         } else {
             printf("  Load:    FAILED\n");
@@ -433,12 +522,13 @@ int main(int argc, char **argv) {
 
     results.pbf_load_ms = get_time_ms() - start;
     results.entity_count = lc_index_entity_count(index);
-    results.memory_mb = (get_memory_kb() - mem_before) / 1024;
+    size_t mem_after = get_memory_kb();
+    results.memory_mb = (mem_after > mem_before) ? ((mem_after - mem_before) / 1024) : 0;
 
     printf("  Entities: %u\n", results.entity_count);
     printf("  Time:     %.2f ms (%.0f entities/sec)\n",
            results.pbf_load_ms,
-           results.entity_count / (results.pbf_load_ms / 1000.0));
+           results.pbf_load_ms > 0.0 ? results.entity_count / (results.pbf_load_ms / 1000.0) : 0.0);
     printf("  Memory:   %zu MB\n", results.memory_mb);
 
     /* Binary index benchmark */
