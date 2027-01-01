@@ -31,8 +31,8 @@ locus/
 │   ├── lc_spatial.h  # Grid-based spatial index
 │   ├── lc_index.h    # Unified geocoding index
 │   ├── lc_query.h    # Query parsing (housenumber splitting)
-│   ├── lc_serialize.h# Index serialization
-│   ├── lc_mmap.h     # Zero-copy mmap'd index (v3/v4)
+│   ├── lc_serialize.h# Index serialization (v5 format)
+│   ├── lc_mmap.h     # Zero-copy mmap'd index (v5)
 │   └── lc_api.h      # REST handler, transport-agnostic
 ├── src/              # Implementation
 │   ├── lc_pbf.c      # PBF file parsing (uses shared library)
@@ -121,6 +121,21 @@ Query → Normalize → Trie Lookup (exact/prefix)
                     ↓         ↓
                 Results ← Rank/Score
 ```
+
+## Binary Index Format & v4 → v5 Migration
+
+- **Current format:** `LC_BINARY_VERSION = 5` (`LC_BINARY_VERSION_V5 = 5`, magic `"LOCU"`).
+- **Breaking change in v5:** Text normalization now expands German sharp S (`ß` `U+00DF` and `ẞ` `U+1E9E`) to `"ss"` (so `Straße`, `Strasse`, and `STRAẞE` match identically) and fixes Turkish dotted/dotless I (`İ` `U+0130`, `ı` `U+0131` → `'i'`). Because `.lcx` files store pre-normalized trie and trigram sections on disk, v4 indexes built with the old normalizer (`ß` → `'s'`) cannot match `"ss"` queries.
+- **Strict version enforcement:** `lc_index_mmap()`, `lc_index_load()`, and `lc_index_load_memory()` deterministically reject stale v2–v4 and unknown `>v5` `.lcx` files with an explicit `stderr` reindex diagnostic so stale indexes are never silently queried.
+- **Migration procedure (rebuild derived `.lcx` artifacts from `.osm.pbf`):**
+  ```bash
+  # Native / API server binary index
+  ./locus/api/locus-geocoder --build-only -S data/region.lcx data/region.osm.pbf
+
+  # Embedded WASM Monaco index (if using locus/wasm)
+  make -C locus/wasm embed-monaco
+  ```
+  Use `lc_binary_version(path)` to inspect an existing `.lcx` file version (`5` = current).
 
 ### Feature Classes
 
