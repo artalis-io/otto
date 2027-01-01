@@ -1811,6 +1811,8 @@ void sg_scratch_init(SGContext *ctx) {
     if (any_flex) {
         total += ALIGN8((size_t)stop_cap * sizeof(SGRouteStop));
     }
+    /* educate_cand, educate_final */
+    total += 2U * ALIGN8((size_t)stop_cap * sizeof(SGRouteStop));
     /* candidate_a, candidate_b */
     total += 2U * ALIGN8((size_t)route_stride * sizeof(uint32_t));
     /* exclusion_counts */
@@ -1853,6 +1855,8 @@ void sg_scratch_init(SGContext *ctx) {
     if (any_flex) {
         s->flex_stops = (SGRouteStop *)sh_arena_alloc(arena, (size_t)stop_cap * sizeof(SGRouteStop));
     }
+    s->educate_cand = (SGRouteStop *)sh_arena_alloc(arena, (size_t)stop_cap * sizeof(SGRouteStop));
+    s->educate_final = (SGRouteStop *)sh_arena_alloc(arena, (size_t)stop_cap * sizeof(SGRouteStop));
     s->candidate_a = (uint32_t *)sh_arena_alloc(arena, (size_t)route_stride * sizeof(uint32_t));
     s->candidate_b = (uint32_t *)sh_arena_alloc(arena, (size_t)route_stride * sizeof(uint32_t));
     if (ctx->num_exclusion_groups > 0) {

@@ -19340,6 +19340,116 @@ static void test_travel_matrix_bounds(void) {
 #include "test_loading_integration.h"
 #include "test_validation_oom.h"
 
+/* Exercise both the ctx->scratch fast-path and the uninitialized-scratch heap
+ * fallback in sg_educate_2opt_intra and sg_educate_or_opt_intra, including both
+ * improving and non-improving exits. */
+static void run_educate_path_case(uint32_t num_reqs, int use_pd, int use_scratch, int already_optimal) {
+    SGContext *ctx = make_config(10, 42);
+    uint32_t depot;
+    uint32_t i;
+    SGRouteSolution sol;
+    double before_dist;
+
+    add_depot_with_location(ctx, &depot, 0, 0);
+    add_vehicle_with_depot(ctx, depot, 0, 10000000, 100000);
+
+    for (i = 0; i < num_reqs; i++) {
+        if (use_pd) {
+            uint32_t idx = (!already_optimal && i == 2U) ? 5U :
+                           ((!already_optimal && i == 5U) ? 2U : i);
+            double px = (double)(idx + 1U) * 10.0;
+            double dx = px + 4.0;
+            add_pd_request(ctx, px, 0.0, 0, 10000000, 0, dx, 0.0, 0, 10000000, 0, 1.0);
+        } else {
+            uint32_t idx = (!already_optimal && i == 3U) ? 7U :
+                           ((!already_optimal && i == 7U) ? 3U : i);
+            double x = (double)(idx + 1U) * 10.0;
+            add_delivery_request(ctx, x, 0.0, 0, 10000000, 0, -1.0);
+        }
+    }
+
+    assert(sg_validate_model(ctx) == SG_STATUS_OK);
+    assert(sg_prepare_travel(ctx) == SG_STATUS_OK);
+    if (use_scratch) {
+        sg_scratch_init(ctx);
+        assert(ctx->scratch.educate_cand != NULL);
+        assert(ctx->scratch.educate_final != NULL);
+    }
+    assert(sg_route_solution_init(ctx, &sol) == AR_STATUS_OK);
+
+    for (i = 0; i < num_reqs; i++) {
+        if (use_pd) {
+            uint32_t slen = sol.route_stop_lengths[0];
+            assert(sg_route_apply_pd_insertion(ctx, &sol, i, 0, slen, slen + 1U, 0.0) == AR_STATUS_OK);
+        } else {
+            assert(sg_route_apply_insertion(ctx, &sol, i, 0, sol.route_lengths[0], 0.0) == AR_STATUS_OK);
+        }
+    }
+
+    if (use_pd) {
+        assert(sol.route_stop_lengths[0] == num_reqs * 2U);
+    } else {
+        assert(sol.route_stop_lengths[0] == num_reqs);
+    }
+    {
+        double exact_dist = 0.0;
+        assert(sg_route_stop_sequence_feasible(ctx, 0,
+            sg_route_vehicle_stop_ptr_const(&sol, 0), sol.route_stop_lengths[0], &exact_dist) == 1);
+        sol.route_distance[0] = exact_dist;
+        sol.total_distance = exact_dist;
+        sg_route_update_timing(ctx, &sol, 0);
+    }
+    assert(sg_route_solution_validate(&sol, ctx) == 1);
+    before_dist = sol.total_distance;
+
+    {
+        uint64_t mod_word = 0;
+        ctx->current_phase = SG_PHASE_2_POLISH;
+        ctx->modified_vehicles = &mod_word;
+        ctx->modified_vehicles_words = 1;
+        sg_modified_vehicles_set(ctx, 0);
+        sg_route_educate(ctx, &sol);
+        ctx->modified_vehicles = NULL;
+        ctx->modified_vehicles_words = 0;
+    }
+
+    assert(sg_route_solution_validate(&sol, ctx) == 1);
+    if (already_optimal) {
+        /* Both 2-opt and OR-opt exhaustively scan and exit non-improving (return 0) */
+        assert(fabs(sol.total_distance - before_dist) < 1e-9);
+    } else {
+        assert(sol.total_distance < before_dist - 1e-6);
+    }
+
+    if (use_pd) {
+        for (i = 0; i < num_reqs; i++) {
+            assert(sol.request_pickup_stop_pos[i] < sol.request_delivery_stop_pos[i]);
+        }
+    }
+
+    sg_route_solution_reset(&sol);
+    sg_scratch_free(ctx);
+    sg_free(ctx);
+}
+
+static void test_s27a_education_scratch_and_heap_paths(void) {
+    /* Scratch fast-path (small + large >256 stops, improving + non-improving) */
+    run_educate_path_case(12, 0, 1, 0);
+    run_educate_path_case(270, 0, 1, 0);
+    run_educate_path_case(12, 0, 1, 1);
+    /* Heap fallback when ctx->scratch is uninitialized (improving + non-improving) */
+    run_educate_path_case(12, 0, 0, 0);
+    run_educate_path_case(12, 0, 0, 1);
+}
+
+static void test_s27a_education_heap_pd_precedence(void) {
+    /* PD routes exercise OR-opt intra (2-opt cannot break adjacent P/D pairs) */
+    run_educate_path_case(8, 1, 1, 0);
+    run_educate_path_case(8, 1, 0, 0);
+    run_educate_path_case(8, 1, 0, 1);
+    run_educate_path_case(136, 1, 1, 0);
+}
+
 int main(void) {
     RUN_TEST(test_loading_json_manual_rounds_and_errors);
     RUN_TEST(test_loading_interrupted_checks_are_not_cached);
@@ -19962,6 +20072,8 @@ int main(void) {
     RUN_TEST(test_s27a_education_improves_or_maintains_distance);
     RUN_TEST(test_s27a_education_phase2_only);
     RUN_TEST(test_s27a_modified_vehicles_bitset);
+    RUN_TEST(test_s27a_education_scratch_and_heap_paths);
+    RUN_TEST(test_s27a_education_heap_pd_precedence);
 
     /* S27d: Zone-ruin Phase 2 (non-threaded) */
     RUN_TEST(test_s27d_zone_ruin_phase2_solve);
@@ -19981,9 +20093,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 515);
+    assert(tests_run == 517);
 #else
-    assert(tests_run == 490);
+    assert(tests_run == 492);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }
