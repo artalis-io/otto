@@ -484,6 +484,266 @@ TEST(normalize_truncated_utf8)
     ASSERT_EQ((int)out[n], 0);
 }
 
+TEST(normalize_unicode_spaces)
+{
+    char buf[128];
+    char *result;
+
+    /* ASCII whitespace classification */
+    ASSERT_EQ(lc_is_space((const uint8_t *)" "), 1);
+    ASSERT_EQ(lc_is_space((const uint8_t *)"\t"), 1);
+    ASSERT_EQ(lc_is_space((const uint8_t *)"\n"), 1);
+    ASSERT_EQ(lc_is_space((const uint8_t *)"\r"), 1);
+
+    /* NBSP (U+00A0: C2 A0) */
+    ASSERT_EQ(lc_is_space((const uint8_t *)"\xC2\xA0"), 2);
+
+    /* U+2000..U+200B (E2 80 80 .. E2 80 8B) */
+    for (uint8_t low = 0x80; low <= 0x8B; low++) {
+        uint8_t seq[4] = { 0xE2, 0x80, low, 0 };
+        ASSERT_EQ(lc_is_space(seq), 3);
+    }
+
+    /* Leading/trailing/internal NBSP and Unicode spaces collapse to single ASCII space */
+    snprintf(buf, sizeof(buf), "%s", "\xC2\xA0New\xC2\xA0\xE2\x80\x83York\xE2\x80\x8B");
+    lc_normalize_whitespace(buf);
+    ASSERT_STR_EQ(buf, "New York");
+
+    /* lc_remove_punctuation replaces Unicode spaces with ASCII space */
+    snprintf(buf, sizeof(buf), "%s", "A\xC2\xA0" "B\xE2\x80\x80" "C\xE2\x80\x8B" "D");
+    lc_remove_punctuation(buf);
+    ASSERT_STR_EQ(buf, "A B C D");
+
+    /* Full normalization with mixed ASCII + Unicode spaces */
+    result = lc_normalize(" \t\xC2\xA0Saint\xE2\x80\x82-\xE2\x80\x89" "Denis\xE2\x80\x8B\r\n");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "saint denis");
+    free(result);
+}
+
+TEST(normalize_punctuation_boundaries)
+{
+    char buf[128];
+    char *result;
+
+    /* Direct lc_remove_punctuation preserves word boundaries with single space per symbol */
+    snprintf(buf, sizeof(buf), "%s", "foo-bar/baz,qux");
+    lc_remove_punctuation(buf);
+    ASSERT_STR_EQ(buf, "foo bar baz qux");
+
+    /* Unicode punctuation (em-dash U+2014, guillemets, multiplication/division signs) */
+    snprintf(buf, sizeof(buf), "%s", "a\xE2\x80\x94" "b\xC3\x97" "c\xC3\xB7" "d");
+    lc_remove_punctuation(buf);
+    ASSERT_STR_EQ(buf, "a b c d");
+
+    /* Full normalization collapses runs of punctuation and spaces */
+    result = lc_normalize("St.-Jean-de-Luz (Pyrénées-Atlantiques), France!");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "st jean de luz pyrenees atlantiques france");
+    free(result);
+
+    result = lc_normalize("123/45, Main St. #6B -- Apt. '7'");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "123 45 main st 6b apt 7");
+    free(result);
+
+    result = lc_normalize("\xC2\xABRue d'Or\xC2\xBB");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "rue d or");
+    free(result);
+}
+
+TEST(normalize_composed_decomposed_and_scripts)
+{
+    char *result;
+
+    /* Precomposed Latin-1 and Latin Extended-A diacritics */
+    result = lc_normalize("Székesfehérvár");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "szekesfehervar");
+    free(result);
+
+    result = lc_normalize("Łódź, Gdańsk, Kraków");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "lodz gdansk krakow");
+    free(result);
+
+    result = lc_normalize("Ångström Øresund Çankaya");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "angstrom oresund cankaya");
+    free(result);
+
+    /* Current contract for German ß (latin1_map maps U+00DF -> 's') and Turkish İ/ı */
+    result = lc_normalize("Straße");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "strase");
+    free(result);
+
+    result = lc_normalize("\xC4\xB0stanbul \xC4\xB1rmak");  /* İstanbul ırmak */
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "istanbul irmak");
+    free(result);
+
+    /* Composed vs decomposed (NFD combining mark U+0301 is non-alnum per current contract) */
+    result = lc_normalize("caf\xC3\xA9");  /* NFC: café */
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "cafe");
+    free(result);
+
+    result = lc_normalize("cafe\xCC\x81");  /* NFD: cafe + U+0301 at word end */
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "cafe");
+    free(result);
+
+    result = lc_normalize("re\xCC\x81sume\xCC\x81");  /* NFD combining mark inside word */
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "re sume");
+    free(result);
+
+    /* Cyrillic and Greek case folding preserved as alphanumeric */
+    result = lc_normalize("МОСКВА");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "москва");
+    free(result);
+
+    result = lc_normalize("ΑΘΗΝΑ");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "αθηνα");
+    free(result);
+}
+
+TEST(normalize_empty_whitespace_punctuation_and_null)
+{
+    char buf[64];
+    char *result;
+
+    /* NULL safety */
+    ASSERT(lc_normalize(NULL) == NULL);
+    ASSERT(lc_lowercase(NULL) == NULL);
+    ASSERT(lc_remove_diacritics(NULL) == NULL);
+    ASSERT(lc_normalize_whitespace(NULL) == NULL);
+    ASSERT(lc_remove_punctuation(NULL) == NULL);
+    ASSERT_EQ(lc_normalize_to(NULL, buf, sizeof(buf)), 0);
+    ASSERT_EQ(lc_normalize_to("abc", NULL, sizeof(buf)), 0);
+    ASSERT_EQ(lc_normalize_to("abc", buf, 0), 0);
+
+    /* Empty string */
+    result = lc_normalize("");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+
+    /* ASCII whitespace-only */
+    result = lc_normalize("   \t\r\n   ");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+
+    /* Unicode whitespace-only */
+    result = lc_normalize("\xC2\xA0\xE2\x80\x80\xE2\x80\x83\xE2\x80\x8B");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+
+    /* Punctuation-only */
+    result = lc_normalize("---!!!...,,,;;;:::\xE2\x80\x94()");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+
+    /* Mixed whitespace and punctuation only */
+    result = lc_normalize(" , \t - \xC2\xA0 ! / ");
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+}
+
+TEST(normalize_invalid_utf8_sequences)
+{
+    char *result;
+
+    /* Stray continuation bytes and invalid lead bytes surrounded by ASCII */
+    const char stray_cont[] = { 'a', (char)0x80, (char)0xBF, 'b', '\0' };
+    result = lc_normalize(stray_cont);
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "ab");
+    free(result);
+
+    const char bad_leads[] = { (char)0xFE, 'H', 'i', (char)0xFF, '\0' };
+    result = lc_normalize(bad_leads);
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "hi");
+    free(result);
+
+    /* Truncated 2-, 3-, and 4-byte sequences at end and mid-string */
+    const char trunc2[] = { 'x', (char)0xC3, '\0' };
+    result = lc_normalize(trunc2);
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "x");
+    free(result);
+
+    const char trunc3[] = { 'x', (char)0xE2, (char)0x80, 'y', '\0' };
+    result = lc_normalize(trunc3);
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "xy");
+    free(result);
+
+    const char trunc4[] = { (char)0xF0, (char)0x9F, (char)0x98, '\0' };
+    result = lc_normalize(trunc4);
+    ASSERT(result != NULL);
+    ASSERT_STR_EQ(result, "");
+    free(result);
+
+    /* Direct lc_remove_punctuation on invalid bytes replaces them with spaces */
+    char buf[16] = { 'a', (char)0x80, (char)0xFF, 'b', '\0' };
+    lc_remove_punctuation(buf);
+    ASSERT_STR_EQ(buf, "a  b");
+}
+
+TEST(normalize_idempotence_corpus)
+{
+    static const char *corpus[] = {
+        "",
+        "   ",
+        "\t\r\n",
+        "\xC2\xA0\xE2\x80\x83\xE2\x80\x8B",
+        "---!!!...",
+        "BUDAPEST",
+        "  New   York  ",
+        "Café Müller!",
+        "ÉLYSÉE-PALACE",
+        "Székesfehérvár",
+        "Zürich / Genève",
+        "São Paulo - SP",
+        "Łódź, Gdańsk & Kraków",
+        "Straße 12/B",
+        "\xC4\xB0stanbul \xC4\xB1rmak",
+        "Saint\xC2\xA0" "Denis\xE2\x80\x89(93)",
+        "caf\xC3\xA9",
+        "cafe\xCC\x81",
+        "re\xCC\x81sume\xCC\x81",
+        "МОСКВА, ул. Арбат 10",
+        "ΑΘΗΝΑ - Πλατεία",
+        "123/45, Main St. #6B",
+        "foo\xE2\x80\x94" "bar\xC3\x97" "baz\xC3\xB7" "qux",
+        "\xE0z",
+        "\xF0\x9F\x98" "ok"
+    };
+    size_t count = sizeof(corpus) / sizeof(corpus[0]);
+
+    for (size_t i = 0; i < count; i++) {
+        char *once = lc_normalize(corpus[i]);
+        ASSERT(once != NULL);
+
+        char *twice = lc_normalize(once);
+        ASSERT(twice != NULL);
+        ASSERT_STR_EQ(once, twice);
+
+        free(twice);
+        free(once);
+    }
+}
+
 /* ============================================================================
  * Trie Tests
  * ============================================================================ */
@@ -1715,6 +1975,12 @@ int main(void)
     RUN_TEST(normalize_full);
     RUN_TEST(normalize_mixed);
     RUN_TEST(normalize_truncated_utf8);
+    RUN_TEST(normalize_unicode_spaces);
+    RUN_TEST(normalize_punctuation_boundaries);
+    RUN_TEST(normalize_composed_decomposed_and_scripts);
+    RUN_TEST(normalize_empty_whitespace_punctuation_and_null);
+    RUN_TEST(normalize_invalid_utf8_sequences);
+    RUN_TEST(normalize_idempotence_corpus);
 
     printf("\nTrie:\n");
     RUN_TEST(trie_create);
