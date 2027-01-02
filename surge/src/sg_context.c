@@ -299,6 +299,7 @@ void sg_free(SGContext *ctx) {
         return;
     }
 
+    sg_scratch_free(ctx);
     free(ctx->loading_cache);
     free(ctx->loading_v2_cache);
     sg_loading_v2_report_invalidate(ctx);
