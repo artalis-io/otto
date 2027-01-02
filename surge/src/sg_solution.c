@@ -2049,6 +2049,7 @@ void sg_scratch_init(SGContext *ctx) {
             ic->num_requests = num_req;
             ic->max_vehicles = num_veh;
             ic->penalty_gen = 0;
+            ic->write_epoch = 0;
             ic->hits = ic->misses = ic->total_hits = ic->total_misses = 0;
             ic->entries = (SGInsertionCacheEntry *)sh_arena_alloc(arena,
                 (size_t)num_req * (size_t)num_veh * sizeof(SGInsertionCacheEntry));
