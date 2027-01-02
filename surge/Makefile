@@ -18,7 +18,7 @@ DEBUG_CFLAGS = $(strip $(CC_WARN) $(CC_DEBUG_OPT) $(CC_STD) $(CC_DEFS) $(CC_PORT
                       -DSG_HAS_THREADS -DDEBUG $(CC_SANITIZE))
 DEBUG_LDFLAGS = $(LD_SANITIZE)
 
-SRCS = src/sg_context.c src/sg_solution.c src/sg_cost.c src/sg_feasibility.c \
+SRCS = src/sg_context.c src/sg_solution.c src/sg_undo.c src/sg_cost.c src/sg_feasibility.c \
        src/sg_construct.c src/sg_construct_cfrs.c src/sg_destroy.c src/sg_repair.c \
        src/sg_postprocess.c src/sg_solve.c src/sg_reader.c src/sg_api.c \
        src/sg_parallel.c src/sg_validate.c src/sg_penalty.c src/sg_time_budget.c \
@@ -107,6 +107,11 @@ test-asan: clean test
 test-concat-verify: CFLAGS += -DSG_CONCAT_VERIFY
 test-concat-verify: clean test
 
+# Run the full suite with every dirty-route undo rollback cross-checked
+# bit-for-bit against an independent full-solution backup (SG_UNDO_VERIFY).
+test-undo-verify: CFLAGS += -DSG_UNDO_VERIFY
+test-undo-verify: clean test
+
 # Compile every Surge source with -Werror to hold the warning-clean line (audit
 # L2). Scoped to surge's OWN src + tools only -- the prebuilt arbor/shared libs
 # and vendor code are not recompiled here, so a vendor or compiler-version
@@ -123,7 +128,7 @@ lint-werror:
         bench-gh-200 bench-gh-all bench-ll-200 bench-ll-all bench-full \
         bench-tune tune-quick tune-all \
         bench-download bench-validate \
-        shared-lib python-test node-test cppcheck fuzz tsan fuzz-smoke cppcheck-all help fuzz-api fuzz-api-smoke test-asan test-concat-verify lint-werror
+        shared-lib python-test node-test cppcheck fuzz tsan fuzz-smoke cppcheck-all help fuzz-api fuzz-api-smoke test-asan test-concat-verify test-undo-verify lint-werror
 
 all: lib $(TEST_BIN)
 
@@ -143,7 +148,7 @@ src/sg_axle.o: src/sg_axle.h src/sg_loading_search.h
 src/sg_loading.o: src/sg_loading_search.h
 src/sg_loading_model.o src/sg_loading_v2.o src/sg_loading_v2_json.o: src/sg_loading_v2_internal.h src/sg_axle.h
 
-$(TEST_BIN): tests/test_surge.c tests/test_loading_integration.h tests/test_validation_oom.h tests/test_solution_pool.h src/sg_validate.c $(LIB_FILE) ../arbor/libarbor.a ../shared/libshared.a src/sg_api_counts.h
+$(TEST_BIN): tests/test_surge.c tests/test_loading_integration.h tests/test_validation_oom.h tests/test_solution_pool.h tests/test_dirty_undo.h src/sg_validate.c $(LIB_FILE) ../arbor/libarbor.a ../shared/libshared.a src/sg_api_counts.h
 	$(CC) $(CFLAGS) $(INCLUDES) $< $(call link_lib,.,surge) $(call link_lib,../arbor,arbor) $(call link_lib,../shared,shared) $(LDFLAGS) $(EXE_OUT)$@
 
 # CLI tools. surge_solve: request JSON -> solution JSON (the CLI companion to the

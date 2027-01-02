@@ -1942,6 +1942,8 @@ void sg_scratch_init(SGContext *ctx) {
     ctx->sol_pool.returns_pooled = 0;
     ctx->sol_pool.returns_dropped = 0;
     ctx->sol_pool.peak_bytes = 0;
+    sg_undo_log_free(ctx);
+    sg_undo_log_reset_stats(ctx);
     s = &ctx->scratch;
     memset(s, 0, sizeof(*s));
 
@@ -2071,4 +2073,5 @@ void sg_scratch_free(SGContext *ctx) {
     }
     memset(&ctx->scratch, 0, sizeof(ctx->scratch));
     sg_solution_pool_drain(ctx);
+    sg_undo_log_free(ctx);
 }

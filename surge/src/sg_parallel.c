@@ -78,6 +78,7 @@ static SGStatus sg_context_clone_init(SGContext *clone, const SGContext *src) {
     memset(&clone->stats, 0, sizeof(SGStats));
     memset(&clone->scratch, 0, sizeof(SGScratchBuffers));
     memset(&clone->sol_pool, 0, sizeof(SGSolutionPool));
+    memset(&clone->undo, 0, sizeof(SGUndoLog));
     clone->solution_arena_size = 0;
     atomic_store(&clone->cancel_requested, 0);
 
@@ -140,6 +141,7 @@ static void sg_context_clone_free(SGContext *clone, SGContext *master) {
         clone->final_solution = NULL;
     }
     sg_solution_pool_drain(clone);
+    sg_undo_log_free(clone);
 
     free(clone->destroy_op_stats);
     clone->destroy_op_stats = NULL;
