@@ -1108,11 +1108,10 @@ static void sg_repair_ejection_fallback(SGContext *ctx, SGRouteSolution *sol) {
 
     for (i = 0; i < n && budget > 0 && !sg_cancelled(ctx); i++) {
         uint32_t req = snapshot[i];
-        SGRouteSolution *backup;
+        SGUndoTx tx;
         if (sol->base.assigned_flags[req]) continue;  /* already placed by a prior chain */
 
-        backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-        if (!backup) continue;
+        if (!sg_undo_begin(ctx, sol, SG_UNDO_WITH_BASE, &tx)) continue;
 
         if (chain_visited) {
             memset(chain_visited, 0, (size_t)sol->base.total_requests * sizeof(uint8_t));
@@ -1125,13 +1124,13 @@ static void sg_repair_ejection_fallback(SGContext *ctx, SGRouteSolution *sol) {
             double cost_after = sg_route_solution_cost(sol, (void *)ctx);
             if (cost_after >= cost_before) {
                 /* Ejection made cost worse — undo */
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback(ctx, sol, &tx);
             } else {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit(ctx, &tx);
                 cost_before = cost_after;
             }
         } else {
-            sg_route_solution_free(backup, (void *)ctx);
+            sg_undo_rollback(ctx, sol, &tx);
         }
 
         if (chain_visited) chain_visited[req] = 0;

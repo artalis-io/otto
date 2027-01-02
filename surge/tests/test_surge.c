@@ -20100,6 +20100,10 @@ int main(void) {
 #ifdef SG_HAS_THREADS
     RUN_TEST(test_dirty_undo_parallel_clone_isolation);
 #endif
+    RUN_TEST(test_dirty_undo_ejection_chain_rollback);
+    RUN_TEST(test_dirty_undo_vehicle_reduction_differential);
+    RUN_TEST(test_dirty_undo_ejection_oom_and_depth_cap);
+    RUN_TEST(test_dirty_undo_repair_ejection_fallback_cache_noise);
 
 #ifdef SG_HAS_THREADS
     /* S27b: Population infrastructure (threaded) */
@@ -20116,9 +20120,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 530);
+    assert(tests_run == 534);
 #else
-    assert(tests_run == 503);
+    assert(tests_run == 507);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

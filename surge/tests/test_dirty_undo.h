@@ -740,3 +740,197 @@ static void test_dirty_undo_parallel_clone_isolation(void) {
     sg_free(ctx);
 }
 #endif
+
+/* 9. Ejection-chain rollback & differential equivalence (multi-depth chains) */
+static void test_dirty_undo_ejection_chain_rollback(void) {
+    SGContext *ctx_undo = dirty_undo_build_vrptw_ctx(22, 6, 40, 1001, 0);
+    SGContext *ctx_full = dirty_undo_build_vrptw_ctx(22, 6, 40, 1001, 0);
+    SGRouteSolution sol_undo, sol_full;
+    char diag[128];
+    uint32_t v;
+
+    /* Set positive fixed cost so ejection_reduce attempts vehicle elimination */
+    for (v = 0; v < 6; v++) {
+        assert(sg_vehicle_set_costs(ctx_undo, v, 500.0, 1.0, 0.0) == SG_STATUS_OK);
+        assert(sg_vehicle_set_costs(ctx_full, v, 500.0, 1.0, 0.0) == SG_STATUS_OK);
+    }
+
+    ctx_full->undo.force_fallback = 1;
+    sg_scratch_init(ctx_undo);
+    sg_scratch_init(ctx_full);
+    dirty_undo_make_populated_solution(ctx_undo, &sol_undo);
+    dirty_undo_make_populated_solution(ctx_full, &sol_full);
+
+    assert(sg_route_postprocess_ejection_reduce(ctx_undo, &sol_undo) == AR_STATUS_OK);
+    assert(sg_route_postprocess_ejection_reduce(ctx_full, &sol_full) == AR_STATUS_OK);
+
+    assert(ctx_undo->undo.tx_begins > 0);
+    assert(ctx_undo->undo.tx_rollbacks > 0);
+    assert(ctx_undo->undo.veh_snapshots > 0);
+    assert(ctx_undo->undo.peak_depth >= 2U);
+    assert(ctx_undo->undo.tx_fallbacks == 0);
+    assert(ctx_undo->undo.depth == 0);
+    assert(ctx_undo->undo.buf_used == 0);
+    assert(ctx_undo->undo.base_buf_used == 0);
+    assert(ctx_full->undo.tx_fallbacks > 0);
+
+    assert(sg_undo_solutions_equal(ctx_undo, &sol_undo, &sol_full, 0, diag, sizeof(diag)) == 1);
+    assert(sg_route_solution_validate(&sol_undo, (void *)ctx_undo) == 1);
+
+    sg_route_solution_reset(&sol_undo);
+    sg_route_solution_reset(&sol_full);
+    sg_scratch_free(ctx_undo);
+    sg_scratch_free(ctx_full);
+    dirty_undo_assert_drained(ctx_undo);
+    dirty_undo_assert_drained(ctx_full);
+    sg_free(ctx_undo);
+    sg_free(ctx_full);
+}
+
+/* 10. Vehicle reduction (strict + relaxed, pair + single) differential equivalence */
+static void test_dirty_undo_vehicle_reduction_differential(void) {
+    SGContext *ctx_undo = dirty_undo_build_vrptw_ctx(20, 6, 40, 1102, 1);
+    SGContext *ctx_full = dirty_undo_build_vrptw_ctx(20, 6, 40, 1102, 1);
+    SGRouteSolution sol_undo, sol_full;
+    char diag[128];
+    uint32_t v;
+
+    for (v = 0; v < 6; v++) {
+        assert(sg_vehicle_set_costs(ctx_undo, v, 500.0, 1.0, 0.0) == SG_STATUS_OK);
+        assert(sg_vehicle_set_costs(ctx_full, v, 500.0, 1.0, 0.0) == SG_STATUS_OK);
+    }
+
+    ctx_full->undo.force_fallback = 1;
+    sg_scratch_init(ctx_undo);
+    sg_scratch_init(ctx_full);
+    dirty_undo_make_populated_solution(ctx_undo, &sol_undo);
+    dirty_undo_make_populated_solution(ctx_full, &sol_full);
+
+    assert(sg_route_postprocess_reduce_vehicles(ctx_undo, &sol_undo) == AR_STATUS_OK);
+    assert(sg_route_postprocess_reduce_vehicles(ctx_full, &sol_full) == AR_STATUS_OK);
+    assert(sg_undo_solutions_equal(ctx_undo, &sol_undo, &sol_full, 0, diag, sizeof(diag)) == 1);
+
+    assert(sg_route_postprocess_reduce_vehicles_relaxed(ctx_undo, &sol_undo, 1.35) == AR_STATUS_OK);
+    assert(sg_route_postprocess_reduce_vehicles_relaxed(ctx_full, &sol_full, 1.35) == AR_STATUS_OK);
+    assert(sg_undo_solutions_equal(ctx_undo, &sol_undo, &sol_full, 0, diag, sizeof(diag)) == 1);
+
+    assert(ctx_undo->undo.tx_begins > 0);
+    assert(ctx_undo->undo.tx_fallbacks == 0);
+    assert(ctx_undo->undo.depth == 0);
+    assert(sg_route_solution_validate(&sol_undo, (void *)ctx_undo) == 1);
+
+    sg_route_solution_reset(&sol_undo);
+    sg_route_solution_reset(&sol_full);
+    sg_scratch_free(ctx_undo);
+    sg_scratch_free(ctx_full);
+    dirty_undo_assert_drained(ctx_undo);
+    dirty_undo_assert_drained(ctx_full);
+    sg_free(ctx_undo);
+    sg_free(ctx_full);
+}
+
+/* 11. Ejection-chain behavior under tight undo byte-cap & depth-cap (no corruption) */
+static void test_dirty_undo_ejection_oom_and_depth_cap(void) {
+    SGContext *ctx = dirty_undo_build_vrptw_ctx(18, 5, 40, 1203, 0);
+    SGRouteSolution sol;
+    uint32_t v;
+
+    for (v = 0; v < 5; v++) {
+        assert(sg_vehicle_set_costs(ctx, v, 500.0, 1.0, 0.0) == SG_STATUS_OK);
+    }
+
+    sg_scratch_init(ctx);
+    dirty_undo_make_populated_solution(ctx, &sol);
+
+    /* Force tight depth limit (2): nested ejection chains beyond depth 2 refuse
+     * cleanly and roll back without corrupting solution or outer transaction. */
+    ctx->undo.max_depth = 2;
+    assert(sg_route_postprocess_ejection_reduce(ctx, &sol) == AR_STATUS_OK);
+    assert(ctx->undo.depth == 0);
+    assert(ctx->undo.buf_used == 0);
+    assert(sg_route_solution_validate(&sol, (void *)ctx) == 1);
+    ctx->undo.max_depth = 0;
+
+    /* Force tiny byte cap (64 B): outermost frames fall back cleanly to full copy. */
+    sg_undo_log_free(ctx);
+    ctx->undo.max_bytes = 64;
+    assert(sg_route_postprocess_ejection_reduce(ctx, &sol) == AR_STATUS_OK);
+    assert(ctx->undo.depth == 0);
+    assert(ctx->undo.fallback_depth == 0);
+    assert(ctx->undo.tx_fallbacks > 0);
+    assert(sg_route_solution_validate(&sol, (void *)ctx) == 1);
+
+    /* Force boundary cap [base_bytes, base_bytes + veh_bytes): begin succeeds in
+     * log mode and first touch transparently promotes to full-copy fallback (review #5). */
+    sg_undo_log_free(ctx);
+    {
+        uint64_t fb_before = ctx->undo.tx_fallbacks;
+        ctx->undo.max_bytes = (size_t)sol.base.total_requests * 24U + 64U;
+        assert(sg_route_postprocess_ejection_reduce(ctx, &sol) == AR_STATUS_OK);
+        assert(ctx->undo.depth == 0);
+        assert(ctx->undo.fallback_depth == 0);
+        assert(ctx->undo.tx_fallbacks > fb_before);
+        assert(sg_route_solution_validate(&sol, (void *)ctx) == 1);
+    }
+
+    /* Force mid-chain cap (~base + 1-2 vehicles): outer tx succeeds in log mode,
+     * deeper nested chains hit cap cleanly without corrupting outer rollback. */
+    sg_undo_log_free(ctx);
+    ctx->undo.max_bytes = 8192U;
+    assert(sg_route_postprocess_ejection_reduce(ctx, &sol) == AR_STATUS_OK);
+    assert(ctx->undo.depth == 0);
+    assert(ctx->undo.fallback_depth == 0);
+    assert(sg_route_solution_validate(&sol, (void *)ctx) == 1);
+    ctx->undo.max_bytes = 0;
+
+    sg_route_solution_reset(&sol);
+    sg_scratch_free(ctx);
+    dirty_undo_assert_drained(ctx);
+    sg_free(ctx);
+}
+
+/* 12. sg_repair_ejection_fallback + SGInsertionCache + noise-regret differential (review #2 & #6) */
+static void test_dirty_undo_repair_ejection_fallback_cache_noise(void) {
+    /* Tight-capacity multi-vehicle VRPTW with insertion cache enabled so repair
+     * invokes sg_repair_ejection_fallback + noise-regret across ALNS iterations. */
+    SGContext *ctx_undo = dirty_undo_build_vrptw_ctx(28, 5, 160, 1304, 0);
+    SGContext *ctx_full = dirty_undo_build_vrptw_ctx(28, 5, 160, 1304, 0);
+    uint32_t v;
+
+    for (v = 0; v < 5; v++) {
+        double tight_cap = 48.0;
+        assert(sg_vehicle_set_capacity(ctx_undo, v, &tight_cap, 1) == SG_STATUS_OK);
+        assert(sg_vehicle_set_capacity(ctx_full, v, &tight_cap, 1) == SG_STATUS_OK);
+        assert(sg_vehicle_set_costs(ctx_undo, v, 200.0, 1.0, 0.0) == SG_STATUS_OK);
+        assert(sg_vehicle_set_costs(ctx_full, v, 200.0, 1.0, 0.0) == SG_STATUS_OK);
+    }
+
+    ctx_undo->config.use_insertion_cache = true;
+    ctx_full->config.use_insertion_cache = true;
+    ctx_full->undo.force_fallback = 1;
+    assert(sg_validate_model(ctx_undo) == SG_STATUS_OK);
+    assert(sg_validate_model(ctx_full) == SG_STATUS_OK);
+
+    {
+        SGStatus st_u = sg_solve(ctx_undo);
+        SGStatus st_f = sg_solve(ctx_full);
+        assert(st_u == SG_STATUS_OK);
+        assert(st_f == SG_STATUS_OK);
+    }
+
+    assert(ctx_undo->undo.tx_begins > 0);
+    assert(ctx_undo->undo.tx_rollbacks > 0);
+    assert(ctx_undo->undo.peak_depth >= 2U);
+    assert(ctx_undo->undo.tx_fallbacks == 0);
+    assert(ctx_full->undo.tx_fallbacks > 0);
+
+    assert(sg_get_unassigned(ctx_undo) == sg_get_unassigned(ctx_full));
+    assert(sg_get_used_vehicle_count(ctx_undo) == sg_get_used_vehicle_count(ctx_full));
+    assert(fabs(sg_get_total_distance(ctx_undo) - sg_get_total_distance(ctx_full)) <= 1e-12);
+    assert(dirty_undo_hash_solution(ctx_undo) == dirty_undo_hash_solution(ctx_full));
+
+    dirty_undo_assert_drained(ctx_undo);
+    dirty_undo_assert_drained(ctx_full);
+    sg_free(ctx_undo);
+    sg_free(ctx_full);
+}

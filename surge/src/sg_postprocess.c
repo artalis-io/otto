@@ -289,7 +289,8 @@ void sg_route_educate(SGContext *ctx, SGRouteSolution *sol) {
 static ARStatus sg_route_try_eliminate_vehicle(const SGContext *ctx,
                                                SGRouteSolution *sol,
                                                uint32_t vehicle_id,
-                                               const SGTimeBudget *tb) {
+                                               const SGTimeBudget *tb,
+                                               SGUndoTx *tx) {
     uint32_t route_len;
     uint32_t *removed_requests = NULL;
     ARStatus status = AR_STATUS_OK;
@@ -302,6 +303,10 @@ static ARStatus sg_route_try_eliminate_vehicle(const SGContext *ctx,
     route_len = sol->route_lengths[vehicle_id];
     if (route_len == 0) {
         return AR_STATUS_OK;
+    }
+
+    if (tx && !sg_undo_touch_vehicle((SGContext *)ctx, sol, tx, vehicle_id)) {
+        return AR_STATUS_OUT_OF_MEMORY;
     }
 
     removed_requests = (uint32_t *)malloc((size_t)route_len * sizeof(uint32_t));
@@ -360,6 +365,10 @@ static ARStatus sg_route_try_eliminate_vehicle(const SGContext *ctx,
                                                           &best_route_distance)) {
                 free(removed_requests);
                 return AR_STATUS_LIMIT;
+            }
+            if (tx && !sg_undo_touch_vehicle((SGContext *)ctx, sol, tx, best_vehicle)) {
+                free(removed_requests);
+                return AR_STATUS_OUT_OF_MEMORY;
             }
             if (best_pickup_pos != UINT32_MAX && best_delivery_pos != UINT32_MAX) {
                 status = sg_route_apply_pd_insertion(ctx, sol, request_id, best_vehicle,
@@ -1445,7 +1454,8 @@ static ARStatus sg_route_try_eliminate_two_vehicles(const SGContext *ctx,
                                                      SGRouteSolution *sol,
                                                      uint32_t vehicle_a,
                                                      uint32_t vehicle_b,
-                                                     const SGTimeBudget *tb) {
+                                                     const SGTimeBudget *tb,
+                                                     SGUndoTx *tx) {
     uint32_t len_a, len_b, total_len;
     uint32_t *removed = NULL;
     ARStatus status = AR_STATUS_OK;
@@ -1461,6 +1471,11 @@ static ARStatus sg_route_try_eliminate_two_vehicles(const SGContext *ctx,
     total_len = len_a + len_b;
     if (total_len == 0) {
         return AR_STATUS_OK;
+    }
+
+    if (tx && (!sg_undo_touch_vehicle((SGContext *)ctx, sol, tx, vehicle_a) ||
+               !sg_undo_touch_vehicle((SGContext *)ctx, sol, tx, vehicle_b))) {
+        return AR_STATUS_OUT_OF_MEMORY;
     }
 
     removed = (uint32_t *)malloc((size_t)total_len * sizeof(uint32_t));
@@ -1528,6 +1543,10 @@ static ARStatus sg_route_try_eliminate_two_vehicles(const SGContext *ctx,
                                                               &best_route_distance)) {
                 free(removed);
                 return AR_STATUS_LIMIT;
+            }
+            if (tx && !sg_undo_touch_vehicle((SGContext *)ctx, sol, tx, best_vehicle)) {
+                free(removed);
+                return AR_STATUS_OUT_OF_MEMORY;
             }
             if (best_pickup_pos != UINT32_MAX && best_delivery_pos != UINT32_MAX) {
                 status = sg_route_apply_pd_insertion(ctx, sol, request_id, best_vehicle,
@@ -1597,7 +1616,8 @@ ARStatus sg_route_postprocess_reduce_vehicles(const SGContext *ctx,
             uint32_t v1 = UINT32_MAX, v2 = UINT32_MAX;
             uint32_t len1 = UINT32_MAX, len2 = UINT32_MAX;
             uint32_t v;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
+            uint32_t before_vehicles_used;
             double before_cost;
             double max_distance_after;
             ARStatus status;
@@ -1632,26 +1652,26 @@ ARStatus sg_route_postprocess_reduce_vehicles(const SGContext *ctx,
                 break;
             }
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
                 free(tried);
                 return AR_STATUS_OUT_OF_MEMORY;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
-            max_distance_after = backup->total_distance * 1.12 + 50.0;
+            before_vehicles_used = sol->vehicles_used;
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            max_distance_after = sol->total_distance * 1.12 + 50.0;
 
             status = sg_route_try_eliminate_two_vehicles(ctx, sol, v1, v2,
-                                                          &ctx->time_budget);
+                                                          &ctx->time_budget, &tx);
             if (status == AR_STATUS_OK &&
-                sol->vehicles_used + 2 == backup->vehicles_used &&
+                sol->vehicles_used + 2 == before_vehicles_used &&
                 sol->total_distance <= max_distance_after &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
                 break;
             }
 
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
             if (tried) {
                 tried[v1] = 1;
             }
@@ -1674,7 +1694,8 @@ ARStatus sg_route_postprocess_reduce_vehicles(const SGContext *ctx,
             uint32_t selected_vehicle = UINT32_MAX;
             uint32_t selected_len = UINT32_MAX;
             uint32_t v;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
+            uint32_t before_vehicles_used;
             double before_cost;
             double max_distance_after;
             ARStatus status;
@@ -1711,26 +1732,26 @@ ARStatus sg_route_postprocess_reduce_vehicles(const SGContext *ctx,
             }
             attempts++;
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
                 free(tried);
                 return AR_STATUS_OUT_OF_MEMORY;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
-            max_distance_after = backup->total_distance * 1.12 + 50.0;
+            before_vehicles_used = sol->vehicles_used;
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            max_distance_after = sol->total_distance * 1.12 + 50.0;
 
             status = sg_route_try_eliminate_vehicle(ctx, sol, selected_vehicle,
-                                                     &ctx->time_budget);
+                                                     &ctx->time_budget, &tx);
             if (status == AR_STATUS_OK &&
-                sol->vehicles_used + 1 == backup->vehicles_used &&
+                sol->vehicles_used + 1 == before_vehicles_used &&
                 sol->total_distance <= max_distance_after &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
                 break;
             }
 
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
         }
     }
 
@@ -1786,7 +1807,8 @@ ARStatus sg_route_postprocess_reduce_vehicles_relaxed(const SGContext *ctx,
             uint32_t v1 = UINT32_MAX, v2 = UINT32_MAX;
             uint32_t len1 = UINT32_MAX, len2 = UINT32_MAX;
             uint32_t v;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
+            uint32_t before_vehicles_used;
             double before_cost;
             double max_distance_after;
             ARStatus status;
@@ -1815,23 +1837,26 @@ ARStatus sg_route_postprocess_reduce_vehicles_relaxed(const SGContext *ctx,
 
             if (v1 == UINT32_MAX || v2 == UINT32_MAX) break;
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) { free(tried); return AR_STATUS_OUT_OF_MEMORY; }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
-            max_distance_after = backup->total_distance * distance_factor + 50.0;
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
+                free(tried);
+                return AR_STATUS_OUT_OF_MEMORY;
+            }
+            before_vehicles_used = sol->vehicles_used;
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            max_distance_after = sol->total_distance * distance_factor + 50.0;
 
             status = sg_route_try_eliminate_two_vehicles(ctx, sol, v1, v2,
-                                                          &ctx->time_budget);
+                                                          &ctx->time_budget, &tx);
             if (status == AR_STATUS_OK &&
-                sol->vehicles_used + 2 == backup->vehicles_used &&
+                sol->vehicles_used + 2 == before_vehicles_used &&
                 sol->total_distance <= max_distance_after &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
                 break;
             }
 
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
             if (tried) tried[v1] = 1;
         }
     }
@@ -1852,7 +1877,8 @@ ARStatus sg_route_postprocess_reduce_vehicles_relaxed(const SGContext *ctx,
             uint32_t selected_vehicle = UINT32_MAX;
             uint32_t selected_len = UINT32_MAX;
             uint32_t v;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
+            uint32_t before_vehicles_used;
             double before_cost;
             double max_distance_after;
             ARStatus status;
@@ -1882,23 +1908,26 @@ ARStatus sg_route_postprocess_reduce_vehicles_relaxed(const SGContext *ctx,
             if (tried) tried[selected_vehicle] = 1;
             attempts++;
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) { free(tried); return AR_STATUS_OUT_OF_MEMORY; }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
-            max_distance_after = backup->total_distance * distance_factor + 50.0;
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
+                free(tried);
+                return AR_STATUS_OUT_OF_MEMORY;
+            }
+            before_vehicles_used = sol->vehicles_used;
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            max_distance_after = sol->total_distance * distance_factor + 50.0;
 
             status = sg_route_try_eliminate_vehicle(ctx, sol, selected_vehicle,
-                                                     &ctx->time_budget);
+                                                     &ctx->time_budget, &tx);
             if (status == AR_STATUS_OK &&
-                sol->vehicles_used + 1 == backup->vehicles_used &&
+                sol->vehicles_used + 1 == before_vehicles_used &&
                 sol->total_distance <= max_distance_after &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
                 break;
             }
 
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
         }
     }
 
@@ -1915,7 +1944,11 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
         return 0;
     }
 
-    /* Step 1: Direct insertion (no new vehicle). */
+    /* Step 1: Direct insertion (no new vehicle).
+     * Guarded by a savepoint tx so both:
+     *   (a) enclosing undo transactions (ejection_reduce / repair_ejection_fallback /
+     *       outer ejection recursion) capture best_v's pre-mutation state, and
+     *   (b) a partial apply failure cannot leak a dirty solution on fallthrough. */
     {
         uint32_t best_v = UINT32_MAX, best_pos = UINT32_MAX;
         uint32_t best_pp = UINT32_MAX, best_dp = UINT32_MAX;
@@ -1925,16 +1958,23 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
                                                         &best_v, &best_pos,
                                                         &best_pp, &best_dp,
                                                         &best_dist)) {
-            ARStatus s;
-            if (best_pp != UINT32_MAX && best_dp != UINT32_MAX) {
-                s = sg_route_apply_pd_insertion(ctx, sol, req, best_v,
-                                                best_pp, best_dp, best_dist);
-            } else {
-                s = sg_route_apply_insertion(ctx, sol, req, best_v,
-                                             best_pos, best_dist);
-            }
-            if (s == AR_STATUS_OK) {
-                return 1;
+            SGUndoTx step1_tx;
+            if (sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &step1_tx)) {
+                if (sg_undo_touch_vehicle((SGContext *)ctx, sol, &step1_tx, best_v)) {
+                    ARStatus s;
+                    if (best_pp != UINT32_MAX && best_dp != UINT32_MAX) {
+                        s = sg_route_apply_pd_insertion(ctx, sol, req, best_v,
+                                                        best_pp, best_dp, best_dist);
+                    } else {
+                        s = sg_route_apply_insertion(ctx, sol, req, best_v,
+                                                     best_pos, best_dist);
+                    }
+                    if (s == AR_STATUS_OK) {
+                        sg_undo_commit((SGContext *)ctx, &step1_tx);
+                        return 1;
+                    }
+                }
+                sg_undo_rollback((SGContext *)ctx, sol, &step1_tx);
             }
         }
     }
@@ -1970,7 +2010,7 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
             for (si = 0; si < vp_len; si++) {
                 uint32_t eject_req = vp_requests_snapshot[si];
                 int32_t eject_width = INT32_MAX;
-                SGRouteSolution *chain_backup;
+                SGUndoTx chain_tx;
                 ARStatus cs;
                 int r_fits = 0;
 
@@ -1998,15 +2038,18 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
                     continue;
                 }
 
-                chain_backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-                if (!chain_backup) {
+                if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &chain_tx)) {
+                    continue;
+                }
+                if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &chain_tx, vp)) {
+                    sg_undo_rollback((SGContext *)ctx, sol, &chain_tx);
                     continue;
                 }
 
                 /* Eject request from V'. */
                 cs = sg_route_unassign_removed_requests(ctx, sol, &eject_req, 1);
                 if (cs != AR_STATUS_OK) {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, chain_backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &chain_tx);
                     continue;
                 }
 
@@ -2060,7 +2103,7 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
                                                     target_v, chain_visited, budget,
                                                     time_probe)) {
                         chain_visited[eject_req] = 0;
-                        sg_route_solution_free(chain_backup, (void *)ctx);
+                        sg_undo_commit((SGContext *)ctx, &chain_tx);
                         free(vp_requests_snapshot);
                         return 1;
                     }
@@ -2068,7 +2111,7 @@ int sg_try_place_with_ejection(const SGContext *ctx, SGRouteSolution *sol,
                 }
 
                 /* Chain failed — restore. */
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, chain_backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &chain_tx);
             }
 
             free(vp_requests_snapshot);
@@ -2349,7 +2392,7 @@ ARStatus sg_route_postprocess_ejection_reduce(const SGContext *ctx, SGRouteSolut
             uint32_t route_len = sol->route_lengths[target_v];
             if (sg_time_budget_expired(&ctx->time_budget, sg_monotonic_seconds())) break;
             uint32_t *requests = NULL;
-            SGRouteSolution *backup = NULL;
+            SGUndoTx tx;
             double before_cost;
             uint32_t ri;
             int all_placed = 1;
@@ -2387,21 +2430,25 @@ ARStatus sg_route_postprocess_ejection_reduce(const SGContext *ctx, SGRouteSolut
                 requests[j] = key;
             }
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
                 free(requests);
                 free(vehicle_order);
                 free(chain_visited);
                 return AR_STATUS_OUT_OF_MEMORY;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, target_v)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                free(requests);
+                continue;
+            }
 
             /* Unassign all requests from target vehicle. */
             {
                 ARStatus status = sg_route_unassign_removed_requests(ctx, sol, requests,
                                                                       (int)route_len);
                 if (status != AR_STATUS_OK) {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                     free(requests);
                     continue;
                 }
@@ -2453,11 +2500,11 @@ ARStatus sg_route_postprocess_ejection_reduce(const SGContext *ctx, SGRouteSolut
             if (all_placed && sol->route_lengths[target_v] == 0 &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
                 /* Vehicle eliminated. */
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 restarted = 1;
                 consecutive_fails = 0;
             } else {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 consecutive_fails++;
                 if (consecutive_fails >= SG_EJECTION_MAX_CONSECUTIVE_FAILS) break;
             }
