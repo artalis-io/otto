@@ -318,7 +318,7 @@ static void sg_undo_restore_base_payload(SGRouteSolution *sol, const uint8_t *sr
 
 static uint64_t sg_undo_ic_writes(const SGContext *ctx) {
     const SGInsertionCache *ic = ctx ? ctx->scratch.insertion_cache : NULL;
-    return ic ? (ic->total_misses + ic->misses) : 0ULL;
+    return ic ? ic->write_epoch : 0ULL;
 }
 
 static int sg_undo_try_fallback_begin(SGContext *ctx, SGRouteSolution *sol, SGUndoTx *tx) {

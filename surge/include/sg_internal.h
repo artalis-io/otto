@@ -167,8 +167,9 @@ typedef struct {
     uint32_t num_requests;
     uint32_t max_vehicles;
     uint64_t penalty_gen;           /* incremented when penalty weights change */
-    uint64_t hits, misses;          /* per-fill counters */
-    uint64_t total_hits, total_misses; /* cumulative */
+    uint64_t write_epoch;           /* monotonic count of entries[] writes (never reset by telemetry) */
+    uint64_t hits, misses;          /* per-fill telemetry counters */
+    uint64_t total_hits, total_misses; /* cumulative telemetry counters */
 } SGInsertionCache;
 
 typedef struct {

@@ -591,7 +591,7 @@ static void test_dirty_undo_generation_and_cache_invalidation(void) {
     sg_undo_rollback(ctx, &sol, &tx);
     assert(sol.route_generation[v0] == gen_before);
 
-    /* Case B: SGInsertionCache written during aborted trial (ic->misses++) ->
+    /* Case B: SGInsertionCache written during aborted trial (ic->write_epoch++) ->
      * generation MUST advance strictly past gen_mutated to invalidate poisoned entries. */
     assert(sg_undo_begin(ctx, &sol, SG_UNDO_WITH_BASE, &tx) == 1);
     assert(sg_undo_touch_vehicle(ctx, &sol, &tx, v0) == 1);
@@ -605,13 +605,16 @@ static void test_dirty_undo_generation_and_cache_invalidation(void) {
         assert(gen_mutated > gen_before);
 
         /* Poison SGInsertionCache at the mutated generation to simulate a cache write
-         * performed during the aborted trial. */
+         * performed during the aborted trial. Also zero telemetry counters to prove
+         * write_epoch detection is decoupled from hits/misses telemetry resets. */
         ce = &ic->entries[(size_t)r0 * ic->max_vehicles + v0];
         ce->generation = gen_mutated;
         ce->penalty_gen = ic->penalty_gen;
         ce->score = -99999.0;
         ce->feasible = 1;
-        ic->misses++;
+        ic->write_epoch++;
+        ic->misses = 0;
+        ic->total_misses = 0;
     }
 
     sg_undo_rollback(ctx, &sol, &tx);
@@ -634,7 +637,9 @@ static void test_dirty_undo_generation_and_cache_invalidation(void) {
         assert(sg_route_unassign_removed_requests(ctx, &sol, &r0, 1) == AR_STATUS_OK);
         gen_mutated = sol.route_generation[v0];
         assert(gen_mutated > gen_before);
-        ctx->scratch.insertion_cache->misses++;
+        ctx->scratch.insertion_cache->write_epoch++;
+        ctx->scratch.insertion_cache->misses = 0;
+        ctx->scratch.insertion_cache->total_misses = 0;
     }
     sg_undo_rollback(ctx, &sol, &tx);
     ctx->undo.force_fallback = 0;

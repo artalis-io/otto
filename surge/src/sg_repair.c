@@ -419,6 +419,7 @@ sg_rank_retry:
                     ce->generation = sol->route_generation[v];
                     ce->penalty_gen = ic->penalty_gen;
                     ce->feasible = 0;
+                    ic->write_epoch++;
                 }
                 goto sg_rank_new_trip;
             }
@@ -445,6 +446,7 @@ sg_rank_retry:
                 ce->pickup_pos = pickup_pos;
                 ce->delivery_pos = delivery_pos;
                 ce->feasible = 1;
+                ic->write_epoch++;
             }
         } else {
             /* O(L) request-level evaluation for delivery-only */
@@ -497,6 +499,7 @@ sg_rank_retry:
                     ce->pickup_pos = UINT32_MAX;
                     ce->delivery_pos = UINT32_MAX;
                 }
+                ic->write_epoch++;
             }
         }
 
