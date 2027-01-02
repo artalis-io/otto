@@ -19341,6 +19341,7 @@ static void test_travel_matrix_bounds(void) {
 #include "test_validation_oom.h"
 #include "test_solution_pool.h"
 #include "test_dirty_undo.h"
+#include "test_insertion_cache.h"
 
 /* Exercise both the ctx->scratch fast-path and the uninitialized-scratch heap
  * fallback in sg_educate_2opt_intra and sg_educate_or_opt_intra, including both
@@ -20060,6 +20061,12 @@ int main(void) {
     RUN_TEST(test_insertion_cache_stats);
     RUN_TEST(test_insertion_cache_config_off);
     RUN_TEST(test_insertion_cache_deterministic);
+    RUN_TEST(test_insertion_cache_educate_invalidation);
+    RUN_TEST(test_insertion_cache_intensify_invalidation);
+    RUN_TEST(test_insertion_cache_penalty_transition);
+    RUN_TEST(test_insertion_cache_rejected_candidate_no_collision);
+    RUN_TEST(test_insertion_cache_multistrategy_alt_no_collision);
+    RUN_TEST(test_insertion_cache_clock_monotonic_cross_context);
 
     /* S25: Generation-Aware SA Reheat */
     RUN_TEST(test_gen_reheat_default_no_effect);
@@ -20116,9 +20123,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 530);
+    assert(tests_run == 536);
 #else
-    assert(tests_run == 503);
+    assert(tests_run == 509);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

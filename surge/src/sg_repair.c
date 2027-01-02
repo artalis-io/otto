@@ -34,6 +34,7 @@ static void sg_route_mark_new_trip(const SGContext *ctx, SGRouteSolution *sol,
     sg_route_update_timing(ctx, sol, vehicle_id);
     sg_route_update_load(ctx, sol, vehicle_id);
     sol->total_distance += (sol->route_distance[vehicle_id] - old_dist);
+    sg_route_generation_bump(sol, vehicle_id);
 }
 
 ARStatus sg_reinsert_removed_requests(SGBootstrapSolution *sol,

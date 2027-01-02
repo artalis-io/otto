@@ -296,8 +296,11 @@ typedef struct {
     SGSegSummary *route_seg_suffix;
 
     /* Move evaluation cache: monotonic counter per vehicle, bumped on any route mutation.
-       Cache entries with stale generation are re-evaluated. Init to 1 so entries at 0 miss. */
+       Driven by a context-wide monotonic clock (route_gen_clock -> &ctx->next_route_gen)
+       so sibling ALNS candidates and alternate construction solutions never collide on
+       the same generation ID. Init via ++clock so cache entries at 0 always miss. */
     uint64_t *route_generation;  /* [num_vehicles] */
+    uint64_t *route_gen_clock;   /* non-owning pointer to &ctx->next_route_gen; NULL if standalone */
 } SGRouteSolution;
 
 /*
@@ -465,7 +468,15 @@ typedef struct {
 } SGUndoTx;
 
 static inline void sg_route_generation_bump(SGRouteSolution *sol, uint32_t v) {
-    if (sol->route_generation) sol->route_generation[v]++;
+    if (!sol || !sol->route_generation) return;
+    if (sol->route_gen_clock) {
+        if (*sol->route_gen_clock < sol->route_generation[v]) {
+            *sol->route_gen_clock = sol->route_generation[v];
+        }
+        sol->route_generation[v] = ++(*sol->route_gen_clock);
+    } else {
+        sol->route_generation[v]++;
+    }
 }
 
 typedef struct {
@@ -733,6 +744,11 @@ struct SGContext {
     /* Pre-allocated scratch buffers (valid between sg_scratch_init/free) */
     SGScratchBuffers scratch;
 
+    /* Context-wide monotonic clock for SGRouteSolution::route_generation[].
+       Ensures distinct route states across sibling ALNS candidates and
+       alternate construction solutions never share a generation ID. */
+    uint64_t next_route_gen;
+
     /* Warm start */
     uint32_t *initial_route_vehicle_ids;
     uint32_t *initial_route_request_ids;
@@ -816,6 +832,14 @@ struct SGContext {
     uint32_t num_phase_stats;
     SGPenaltySnapshot penalty_snapshot;       /* copied before sg_penalty_free */
 };
+
+/* Invalidate all SGInsertionCache entries (e.g., on penalty mode/weight change
+   or strategy boundary) without zeroing entries[]. */
+static inline void sg_insertion_cache_invalidate(SGContext *ctx) {
+    if (ctx && ctx->scratch.insertion_cache) {
+        ctx->scratch.insertion_cache->penalty_gen++;
+    }
+}
 
 /* Modified-vehicles bitset helpers (for education phase) */
 static inline void sg_modified_vehicles_clear(SGContext *ctx) {
