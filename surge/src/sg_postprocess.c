@@ -99,12 +99,20 @@ static int sg_educate_2opt_intra(const SGContext *ctx, SGRouteSolution *sol, uin
     uint32_t stop_len = sol->route_stop_lengths[v];
     const SGRouteStop *stops = sg_route_vehicle_stop_ptr_const(sol, v);
     SGRouteStop *candidate;
+    int heap_cand = 0;
     uint32_t i, j, k;
 
     if (stop_len < 4) return 0;
 
-    candidate = (SGRouteStop *)malloc((size_t)stop_len * sizeof(SGRouteStop));
-    if (!candidate) return 0;
+    if (ctx->scratch.educate_cand && stop_len <= ctx->scratch.stop_capacity) {
+        candidate = ctx->scratch.educate_cand;
+    } else {
+        size_t stop_count = (size_t)stop_len;
+        if (stop_count > SIZE_MAX / sizeof(SGRouteStop)) return 0;
+        candidate = (SGRouteStop *)malloc(stop_count * sizeof(SGRouteStop));
+        if (!candidate) return 0;
+        heap_cand = 1;
+    }
 
     for (i = 0; i + 2 < stop_len && !sg_cancelled(ctx); i++) {
         for (j = i + 2; j < stop_len; j++) {
@@ -163,12 +171,12 @@ static int sg_educate_2opt_intra(const SGContext *ctx, SGRouteSolution *sol, uin
             sol->route_distance[v] = new_dist;
             sg_route_update_timing(ctx, sol, v);
 
-            free(candidate);
+            if (heap_cand) free(candidate);
             return 1;
         }
     }
 
-    free(candidate);
+    if (heap_cand) free(candidate);
     return 0;
 }
 
@@ -177,12 +185,24 @@ static int sg_educate_or_opt_intra(const SGContext *ctx, SGRouteSolution *sol, u
     uint32_t stop_len = sol->route_stop_lengths[v];
     const SGRouteStop *stops;
     SGRouteStop *candidate;
+    SGRouteStop *final_cand;
+    int heap_buf = 0;
     int seg_k;
 
     if (stop_len < 3) return 0;
 
-    candidate = (SGRouteStop *)malloc((size_t)stop_len * sizeof(SGRouteStop));
-    if (!candidate) return 0;
+    if (ctx->scratch.educate_cand && ctx->scratch.educate_final &&
+        stop_len <= ctx->scratch.stop_capacity) {
+        candidate = ctx->scratch.educate_cand;
+        final_cand = ctx->scratch.educate_final;
+    } else {
+        size_t stop_count = (size_t)stop_len;
+        if (stop_count > SIZE_MAX / (2U * sizeof(SGRouteStop))) return 0;
+        candidate = (SGRouteStop *)malloc(stop_count * 2U * sizeof(SGRouteStop));
+        if (!candidate) return 0;
+        final_cand = candidate + stop_len;
+        heap_buf = 1;
+    }
 
     stops = sg_route_vehicle_stop_ptr_const(sol, v);
 
@@ -210,49 +230,41 @@ static int sg_educate_or_opt_intra(const SGContext *ctx, SGRouteSolution *sol, u
                     if (r >= start && r < start + (uint32_t)seg_k) continue;
                     candidate[dst++] = stops[r];
                 }
-                /* Now insert segment at ins */
-                {
-                    SGRouteStop *final_cand = (SGRouteStop *)malloc(
-                        (size_t)stop_len * sizeof(SGRouteStop));
-                    if (!final_cand) { free(candidate); return 0; }
+                /* Insert segment at ins using hoisted final_cand buffer */
+                if (ins > 0)
+                    memcpy(final_cand, candidate, (size_t)ins * sizeof(SGRouteStop));
+                memcpy(&final_cand[ins], &stops[start],
+                       (size_t)seg_k * sizeof(SGRouteStop));
+                if (ins < reduced_len)
+                    memcpy(&final_cand[ins + seg_k], &candidate[ins],
+                           (size_t)(reduced_len - ins) * sizeof(SGRouteStop));
 
-                    if (ins > 0)
-                        memcpy(final_cand, candidate, (size_t)ins * sizeof(SGRouteStop));
-                    memcpy(&final_cand[ins], &stops[start],
-                           (size_t)seg_k * sizeof(SGRouteStop));
-                    if (ins < reduced_len)
-                        memcpy(&final_cand[ins + seg_k], &candidate[ins],
-                               (size_t)(reduced_len - ins) * sizeof(SGRouteStop));
-
-                    if (!sg_route_stop_sequence_feasible(ctx, v, final_cand, stop_len, &new_dist) ||
-                        new_dist >= sol->route_distance[v] - 1e-9) {
-                        free(final_cand);
-                        continue;
-                    }
-
-                    /* Apply */
-                    memcpy(sg_route_vehicle_stop_ptr(sol, v), final_cand,
-                           (size_t)stop_len * sizeof(SGRouteStop));
-                    for (r = 0; r < stop_len; r++) {
-                        uint32_t req = final_cand[r].request_id;
-                        if (final_cand[r].is_pickup)
-                            sol->request_pickup_stop_pos[req] = r;
-                        else
-                            sol->request_delivery_stop_pos[req] = r;
-                    }
-                    sol->total_distance += (new_dist - sol->route_distance[v]);
-                    sol->route_distance[v] = new_dist;
-                    sg_route_update_timing(ctx, sol, v);
-
-                    free(final_cand);
-                    free(candidate);
-                    return 1;
+                if (!sg_route_stop_sequence_feasible(ctx, v, final_cand, stop_len, &new_dist) ||
+                    new_dist >= sol->route_distance[v] - 1e-9) {
+                    continue;
                 }
+
+                /* Apply */
+                memcpy(sg_route_vehicle_stop_ptr(sol, v), final_cand,
+                       (size_t)stop_len * sizeof(SGRouteStop));
+                for (r = 0; r < stop_len; r++) {
+                    uint32_t req = final_cand[r].request_id;
+                    if (final_cand[r].is_pickup)
+                        sol->request_pickup_stop_pos[req] = r;
+                    else
+                        sol->request_delivery_stop_pos[req] = r;
+                }
+                sol->total_distance += (new_dist - sol->route_distance[v]);
+                sol->route_distance[v] = new_dist;
+                sg_route_update_timing(ctx, sol, v);
+
+                if (heap_buf) free(candidate);
+                return 1;
             }
         }
     }
 
-    free(candidate);
+    if (heap_buf) free(candidate);
     return 0;
 }
 

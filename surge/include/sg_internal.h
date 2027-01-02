@@ -206,6 +206,9 @@ typedef struct {
     /* Candidate route for the flexible-departure insertion check; NULL when
        no vehicle has a flexible departure */
     SGRouteStop *flex_stops;   /* stop_cap */
+    /* Intra-route education (sg_educate_2opt_intra, sg_educate_or_opt_intra) */
+    SGRouteStop *educate_cand;  /* stop_cap */
+    SGRouteStop *educate_final; /* stop_cap */
     /* Local search (2opt*, cross-exchange, or-opt) */
     uint32_t *candidate_a;     /* route_stride */
     uint32_t *candidate_b;     /* route_stride */
