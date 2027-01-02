@@ -19340,6 +19340,7 @@ static void test_travel_matrix_bounds(void) {
 #include "test_loading_integration.h"
 #include "test_validation_oom.h"
 #include "test_solution_pool.h"
+#include "test_dirty_undo.h"
 
 /* Exercise both the ctx->scratch fast-path and the uninitialized-scratch heap
  * fallback in sg_educate_2opt_intra and sg_educate_or_opt_intra, including both
@@ -20088,6 +20089,18 @@ int main(void) {
     RUN_TEST(test_solution_pool_parallel_clone_isolation);
 #endif
 
+    /* Dirty-route transactional undo correctness, bounds, cache & clone isolation */
+    RUN_TEST(test_dirty_undo_commit_and_exact_rollback);
+    RUN_TEST(test_dirty_undo_dedup_and_dynamic_expansion);
+    RUN_TEST(test_dirty_undo_nested_savepoints);
+    RUN_TEST(test_dirty_undo_oom_cap_and_fallback);
+    RUN_TEST(test_dirty_undo_generation_and_cache_invalidation);
+    RUN_TEST(test_dirty_undo_ls_differential_vrptw_and_pdptw);
+    RUN_TEST(test_dirty_undo_cancel_and_zero_retention);
+#ifdef SG_HAS_THREADS
+    RUN_TEST(test_dirty_undo_parallel_clone_isolation);
+#endif
+
 #ifdef SG_HAS_THREADS
     /* S27b: Population infrastructure (threaded) */
     RUN_TEST(test_s27b_population_pool_size_25);
@@ -20103,9 +20116,9 @@ int main(void) {
     printf("================\n");
     printf("%d/%d tests passed\n", tests_passed, tests_run);
 #ifdef SG_HAS_THREADS
-    assert(tests_run == 522);
+    assert(tests_run == 530);
 #else
-    assert(tests_run == 496);
+    assert(tests_run == 503);
 #endif
     return tests_passed == tests_run ? 0 : 1;
 }

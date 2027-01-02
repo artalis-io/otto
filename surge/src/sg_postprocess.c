@@ -419,7 +419,7 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
             double best_dist_a = 0.0;
             double best_dist_b = 0.0;
             double before_cost;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
             ARStatus status;
 
             if (req_b >= sol->base.total_requests || !sol->base.assigned_flags[req_b]) {
@@ -448,17 +448,21 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
                     continue;
             }
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
                 continue;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, vehicle_a) ||
+                !sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, vehicle_b)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                continue;
+            }
 
             ids[0] = req_a;
             ids[1] = req_b;
             status = sg_route_unassign_removed_requests(ctx, sol, ids, 2);
             if (status != AR_STATUS_OK) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
@@ -470,7 +474,11 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
                                                                  &best_vehicle_a, &best_pos_a,
                                                                  &pickup_pos_a, &delivery_pos_a,
                                                                  &best_dist_a)) {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                    continue;
+                }
+                if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, best_vehicle_a)) {
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                     continue;
                 }
                 if (pickup_pos_a != UINT32_MAX && delivery_pos_a != UINT32_MAX) {
@@ -481,7 +489,7 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
                                                       best_pos_a, best_dist_a);
                 }
                 if (status != AR_STATUS_OK) {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                     continue;
                 }
 
@@ -489,7 +497,11 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
                                                                  &best_vehicle_b, &best_pos_b,
                                                                  &pickup_pos_b, &delivery_pos_b,
                                                                  &best_dist_b)) {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                    continue;
+                }
+                if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, best_vehicle_b)) {
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                     continue;
                 }
                 if (pickup_pos_b != UINT32_MAX && delivery_pos_b != UINT32_MAX) {
@@ -501,18 +513,18 @@ static int sg_route_try_exchange_once(const SGContext *ctx, SGRouteSolution *sol
                 }
             }
             if (status != AR_STATUS_OK) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
             if (sol->base.num_unassigned == 0 &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
                 break;
             }
 
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
         }
     }
 
@@ -640,9 +652,13 @@ static int sg_route_try_2opt_star_once(const SGContext *ctx, SGRouteSolution *so
                     }
 
                     {
-                        SGRouteSolution *backup =
-                            (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-                        if (!backup) {
+                        SGUndoTx tx;
+                        if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) {
+                            continue;
+                        }
+                        if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, va) ||
+                            !sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, vb)) {
+                            sg_undo_rollback((SGContext *)ctx, sol, &tx);
                             continue;
                         }
 
@@ -675,7 +691,7 @@ static int sg_route_try_2opt_star_once(const SGContext *ctx, SGRouteSolution *so
 
                         if (!sg_route_rebuild_vehicle_stop_state(ctx, sol, va) ||
                             !sg_route_rebuild_vehicle_stop_state(ctx, sol, vb)) {
-                            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                            sg_undo_rollback((SGContext *)ctx, sol, &tx);
                             route_a = sg_route_vehicle_ptr_const(sol, va);
                             route_b = sg_route_vehicle_ptr_const(sol, vb);
                             continue;
@@ -688,7 +704,7 @@ static int sg_route_try_2opt_star_once(const SGContext *ctx, SGRouteSolution *so
                         sg_route_recompute_compat_tracking(ctx, sol, va);
                         sg_route_recompute_compat_tracking(ctx, sol, vb);
                         sol->total_distance = new_total;
-                        sg_route_solution_free(backup, (void *)ctx);
+                        sg_undo_commit((SGContext *)ctx, &tx);
                         improved = 1;
                         break;
                     }
@@ -878,11 +894,16 @@ static int sg_route_try_or_opt_once(const SGContext *ctx, SGRouteSolution *sol) 
 
                         /* Apply the move */
                         {
-                            SGRouteSolution *backup =
-                                (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
+                            SGUndoTx tx;
                             uint32_t r;
 
-                            if (!backup) {
+                            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) {
+                                continue;
+                            }
+                            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, va) ||
+                                (va != vb &&
+                                 !sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, vb))) {
+                                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                                 continue;
                             }
 
@@ -930,7 +951,7 @@ static int sg_route_try_or_opt_once(const SGContext *ctx, SGRouteSolution *sol) 
                             if (!sg_route_rebuild_vehicle_stop_state(ctx, sol, va) ||
                                 (va != vb &&
                                  !sg_route_rebuild_vehicle_stop_state(ctx, sol, vb))) {
-                                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                                 route_a = sg_route_vehicle_ptr_const(sol, va);
                                 route_b_base = (va == vb) ? candidate_src : sg_route_vehicle_ptr_const(sol, vb);
                                 continue;
@@ -967,7 +988,7 @@ static int sg_route_try_or_opt_once(const SGContext *ctx, SGRouteSolution *sol) 
                                 sol->vehicles_used = used;
                             }
 
-                            sg_route_solution_free(backup, (void *)ctx);
+                            sg_undo_commit((SGContext *)ctx, &tx);
                             improved = 1;
                             break;
                         }
@@ -1154,11 +1175,15 @@ static int sg_route_try_cross_exchange_once(const SGContext *ctx, SGRouteSolutio
 
                             /* Apply the move */
                             {
-                                SGRouteSolution *backup =
-                                    (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
+                                SGUndoTx tx;
                                 uint32_t r;
 
-                                if (!backup) {
+                                if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) {
+                                    continue;
+                                }
+                                if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, va) ||
+                                    !sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, vb)) {
+                                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                                     continue;
                                 }
 
@@ -1192,7 +1217,7 @@ static int sg_route_try_cross_exchange_once(const SGContext *ctx, SGRouteSolutio
 
                                 if (!sg_route_rebuild_vehicle_stop_state(ctx, sol, va) ||
                                     !sg_route_rebuild_vehicle_stop_state(ctx, sol, vb)) {
-                                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                                     route_a = sg_route_vehicle_ptr_const(sol, va);
                                     route_b = sg_route_vehicle_ptr_const(sol, vb);
                                     continue;
@@ -1208,7 +1233,7 @@ static int sg_route_try_cross_exchange_once(const SGContext *ctx, SGRouteSolutio
                                 sol->route_distance[vb] = new_dist_b;
                                 sol->total_distance = new_total;
 
-                                sg_route_solution_free(backup, (void *)ctx);
+                                sg_undo_commit((SGContext *)ctx, &tx);
                                 improved = 1;
                                 break;
                             }
@@ -2507,7 +2532,7 @@ ARStatus sg_route_postprocess_polish_distance(const SGContext *ctx,
         for (i = 0; i < sweep_count; i++) {
             uint32_t request_id = requests[i];
             uint32_t original_vehicle;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
             double before_cost;
             ARStatus status;
             uint32_t best_vehicle = UINT32_MAX;
@@ -2526,16 +2551,22 @@ ARStatus sg_route_postprocess_polish_distance(const SGContext *ctx,
             }
 
             original_vehicle = sol->request_vehicle[request_id];
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            if (original_vehicle >= sol->num_vehicles) {
+                continue;
+            }
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) {
                 free(requests);
                 return AR_STATUS_OUT_OF_MEMORY;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, original_vehicle)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                continue;
+            }
 
             status = sg_route_unassign_removed_requests(ctx, sol, &request_id, 1);
             if (status != AR_STATUS_OK) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
@@ -2544,7 +2575,12 @@ ARStatus sg_route_postprocess_polish_distance(const SGContext *ctx,
                                                              &best_vehicle, &best_pos,
                                                              &best_pickup_pos, &best_delivery_pos,
                                                              &best_route_distance)) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                continue;
+            }
+
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, best_vehicle)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
@@ -2557,21 +2593,21 @@ ARStatus sg_route_postprocess_polish_distance(const SGContext *ctx,
                                                   best_route_distance);
             }
             if (status != AR_STATUS_OK) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
             if (sol->base.num_unassigned != 0 ||
                 sol->vehicles_used > max_vehicles ||
                 sg_route_solution_cost(sol, (void *)ctx) >= before_cost - 1e-9) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 continue;
             }
 
             if (sol->vehicles_used < max_vehicles) {
                 max_vehicles = sol->vehicles_used;
             }
-            sg_route_solution_free(backup, (void *)ctx);
+            sg_undo_commit((SGContext *)ctx, &tx);
             improved = 1;
         }
 
@@ -2676,12 +2712,17 @@ int sg_route_try_2opt_intra_once(const SGContext *ctx, SGRouteSolution *sol) {
 
                 /* Apply the move */
                 {
-                    SGRouteSolution *backup =
-                        (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
+                    SGUndoTx tx;
                     double before_cost;
+                    double old_dist_v;
 
-                    if (!backup) continue;
-                    before_cost = sg_route_solution_cost(backup, (void *)ctx);
+                    if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) continue;
+                    before_cost = sg_route_solution_cost(sol, (void *)ctx);
+                    old_dist_v = sol->route_distance[v];
+                    if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, v)) {
+                        sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                        continue;
+                    }
 
                     /* Copy reversed stops into solution */
                     memcpy(sg_route_vehicle_stop_ptr(sol, v), candidate,
@@ -2700,15 +2741,15 @@ int sg_route_try_2opt_intra_once(const SGContext *ctx, SGRouteSolution *sol) {
                     /* Update timing and distance */
                     sg_route_update_timing(ctx, sol, v);
                     sol->total_distance = sol->total_distance
-                                          - backup->route_distance[v]
+                                          - old_dist_v
                                           + sol->route_distance[v];
 
                     if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                        sg_route_solution_free(backup, (void *)ctx);
+                        sg_undo_commit((SGContext *)ctx, &tx);
                         improved = 1;
                         break;
                     } else {
-                        sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                        sg_undo_rollback((SGContext *)ctx, sol, &tx);
                         stops = sg_route_vehicle_stop_ptr_const(sol, v);
                     }
                 }
@@ -2837,13 +2878,18 @@ int sg_route_try_pd_relocate_intra_once(const SGContext *ctx, SGRouteSolution *s
 
             if (found_better) {
                 /* Apply the best placement */
-                SGRouteSolution *backup =
-                    (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
+                SGUndoTx tx;
                 double before_cost;
+                double old_dist_v;
                 uint32_t wi = 0, si, k;
 
-                if (!backup) continue;
-                before_cost = sg_route_solution_cost(backup, (void *)ctx);
+                if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) continue;
+                before_cost = sg_route_solution_cost(sol, (void *)ctx);
+                old_dist_v = sol->route_distance[v];
+                if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, v)) {
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                    continue;
+                }
 
                 /* Build best candidate */
                 for (si = 0; si < reduced_len + 2; si++) {
@@ -2874,14 +2920,14 @@ int sg_route_try_pd_relocate_intra_once(const SGContext *ctx, SGRouteSolution *s
 
                 sg_route_update_timing(ctx, sol, v);
                 sol->total_distance = sol->total_distance
-                                      - backup->route_distance[v]
+                                      - old_dist_v
                                       + sol->route_distance[v];
 
                 if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                    sg_route_solution_free(backup, (void *)ctx);
+                    sg_undo_commit((SGContext *)ctx, &tx);
                     improved = 1;
                 } else {
-                    sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                    sg_undo_rollback((SGContext *)ctx, sol, &tx);
                 }
             }
         }
@@ -2920,7 +2966,7 @@ int sg_route_try_pd_relocate_once(const SGContext *ctx, SGRouteSolution *sol) {
     for (i = 0; i < count && !improved; i++) {
         uint32_t req = requests[i];
         uint32_t va;
-        SGRouteSolution *backup;
+        SGUndoTx tx;
         double before_cost;
         ARStatus status;
         uint32_t best_vb = UINT32_MAX;
@@ -2937,14 +2983,17 @@ int sg_route_try_pd_relocate_once(const SGContext *ctx, SGRouteSolution *sol) {
         va = sol->request_vehicle[req];
         if (va >= sol->num_vehicles) continue;
 
-        backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-        if (!backup) continue;
-        before_cost = sg_route_solution_cost(backup, (void *)ctx);
+        if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_WITH_BASE, &tx)) continue;
+        before_cost = sg_route_solution_cost(sol, (void *)ctx);
+        if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, va)) {
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
+            continue;
+        }
 
         /* Remove request from source vehicle */
         status = sg_route_unassign_removed_requests(ctx, sol, &req, 1);
         if (status != AR_STATUS_OK) {
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
             continue;
         }
 
@@ -2988,19 +3037,23 @@ int sg_route_try_pd_relocate_once(const SGContext *ctx, SGRouteSolution *sol) {
         }
 
         if (found) {
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, best_vb)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                continue;
+            }
             status = sg_route_apply_pd_insertion(ctx, sol, req, best_vb,
                                                   best_pp, best_dp,
                                                   best_route_dist);
             if (status == AR_STATUS_OK &&
                 sol->base.num_unassigned == 0 &&
                 sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
             } else {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
             }
         } else {
-            sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            sg_undo_rollback((SGContext *)ctx, sol, &tx);
         }
     }
 
@@ -3029,7 +3082,7 @@ int sg_route_try_pd_reorder_once(const SGContext *ctx, SGRouteSolution *sol) {
             SGRouteStop tmp;
             uint32_t req_i, req_i1;
             uint32_t pickup_pos_i, pickup_pos_i1;
-            SGRouteSolution *backup;
+            SGUndoTx tx;
             double before_cost;
             double new_dist = 0.0;
 
@@ -3050,22 +3103,35 @@ int sg_route_try_pd_reorder_once(const SGContext *ctx, SGRouteSolution *sol) {
                 continue;
             }
 
-            backup = (SGRouteSolution *)sg_route_solution_copy(sol, (void *)ctx);
-            if (!backup) {
+            /* Trial-swap and check feasibility before taking an undo snapshot */
+            tmp = stops[i];
+            stops[i] = stops[i + 1];
+            stops[i + 1] = tmp;
+            if (!sg_route_stop_sequence_feasible(ctx, v, stops, stop_len, &new_dist)) {
+                tmp = stops[i];
+                stops[i] = stops[i + 1];
+                stops[i + 1] = tmp;
                 continue;
             }
-            before_cost = sg_route_solution_cost(backup, (void *)ctx);
-
-            /* Swap the two delivery stops */
+            /* Restore pre-swap order so snapshot captures clean pre-mutation state */
             tmp = stops[i];
             stops[i] = stops[i + 1];
             stops[i + 1] = tmp;
 
-            /* Check feasibility of swapped sequence */
-            if (!sg_route_stop_sequence_feasible(ctx, v, stops, stop_len, &new_dist)) {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+            if (!sg_undo_begin((SGContext *)ctx, sol, SG_UNDO_VEHICLES_ONLY, &tx)) {
                 continue;
             }
+            before_cost = sg_route_solution_cost(sol, (void *)ctx);
+            if (!sg_undo_touch_vehicle((SGContext *)ctx, sol, &tx, v)) {
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
+                continue;
+            }
+
+            /* Apply the two-stop swap */
+            stops = sg_route_vehicle_stop_ptr(sol, v);
+            tmp = stops[i];
+            stops[i] = stops[i + 1];
+            stops[i + 1] = tmp;
 
             /* Apply: update indices, timing, and distances */
             sol->request_delivery_stop_pos[req_i] = i + 1;
@@ -3077,10 +3143,10 @@ int sg_route_try_pd_reorder_once(const SGContext *ctx, SGRouteSolution *sol) {
             }
 
             if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
-                sg_route_solution_free(backup, (void *)ctx);
+                sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
             } else {
-                sg_route_restore_from_backup_ctx((SGContext *)ctx, sol, backup);
+                sg_undo_rollback((SGContext *)ctx, sol, &tx);
             }
         }
     }

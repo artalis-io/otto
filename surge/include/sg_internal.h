@@ -347,6 +347,123 @@ typedef struct {
     uint64_t returns_dropped;
 } SGSolutionPool;
 
+/*
+ * Bounded transactional dirty-route undo log (savepoint stack).
+ *
+ * Ownership & lifecycle invariants:
+ *   1. Explicit begin / touch / commit / rollback: callers must call
+ *      sg_undo_touch_vehicle() BEFORE mutating any route state for vehicle v.
+ *   2. Exact restoration: rollback replays dirty-vehicle snapshots in LIFO
+ *      order, restores global scalars (and base/request arrays when
+ *      SG_UNDO_WITH_BASE is set), clears grown tail slots to canonical
+ *      sentinels, and advances route_generation[v] monotonically if it
+ *      changed during the aborted trial (preventing SGInsertionCache hits
+ *      against rolled-back mutations).
+ *   3. Deduplication & nesting: veh_stamp[v] guarantees at most one snapshot
+ *      per vehicle per transaction frame; nested frames (up to
+ *      SG_UNDO_MAX_DEPTH) retain committed child snapshots until the
+ *      outermost frame closes so an enclosing rollback undoes child edits.
+ *   4. Bounded memory & fallback: capped at SG_UNDO_DEFAULT_MAX_BYTES
+ *      (16 MiB unless overridden for testing). Outermost begin falls back
+ *      transparently to sg_route_solution_copy(); mid-transaction touch
+ *      failure returns 0 before mutation so rollback succeeds without
+ *      allocating. sg_scratch_free() and sg_free() drain all undo storage
+ *      to 0 B between solves.
+ *   5. Context isolation: sg_context_clone() and shadow_init() zero undo on
+ *      creation; undo logs are never shared across threads or contexts.
+ */
+#define SG_UNDO_MAX_DEPTH         16U
+#define SG_UNDO_DEFAULT_MAX_BYTES (16U * 1024U * 1024U)
+#define SG_UNDO_VEHICLES_ONLY     0U
+#define SG_UNDO_WITH_BASE         1U
+
+typedef struct {
+    uint32_t vehicle_id;
+    uint64_t prev_stamp;
+    size_t   prev_buf_used;
+    size_t   payload_off;
+    size_t   payload_bytes;
+    uint32_t route_len;
+    uint32_t stop_len;
+    uint32_t break_count;
+    uint32_t trip_count;
+    double   distance;
+    double   duration;
+    double   waiting;
+    double   overtime;
+    double   tw_penalty;
+    double   depot_depart;
+    double   depot_return;
+    double   break_time;
+    double   total_work;
+    uint64_t commodities;
+    uint64_t route_generation;
+    double   route_violations[SG_PENALTY_COUNT];
+    uint8_t  saved_req_meta;
+} SGUndoVehEntry;
+
+typedef struct {
+    uint8_t *buf;
+    size_t   buf_used;
+    size_t   buf_cap;
+    uint8_t *base_buf;
+    size_t   base_buf_used;
+    size_t   base_buf_cap;
+    size_t   max_bytes; /* 0 -> SG_UNDO_DEFAULT_MAX_BYTES */
+
+    SGUndoVehEntry *veh_entries;
+    uint32_t        num_veh_entries;
+    uint32_t        veh_entries_cap;
+
+    uint64_t *veh_stamp;
+    uint32_t  veh_stamp_cap;
+    uint64_t  next_stamp;
+
+    const SGRouteSolution *active_sol;
+    uint32_t depth;
+    uint32_t fallback_depth;
+    uint32_t peak_depth;
+    uint32_t max_depth; /* 0 -> SG_UNDO_MAX_DEPTH */
+    uint8_t  force_fallback; /* test knob: force outermost begin to use full copy */
+    uint32_t frame_flags[SG_UNDO_MAX_DEPTH];
+    uint64_t frame_stamps[SG_UNDO_MAX_DEPTH];
+
+    /* Telemetry (reset per solve in sg_scratch_init) */
+    uint64_t tx_begins;
+    uint64_t tx_commits;
+    uint64_t tx_rollbacks;
+    uint64_t tx_fallbacks;
+    uint64_t veh_snapshots;
+    uint64_t veh_dedup_hits;
+    uint64_t bytes_copied_save;
+    uint64_t bytes_copied_restore;
+    size_t   peak_buf_bytes;
+    size_t   peak_alloc_bytes;
+} SGUndoLog;
+
+typedef struct {
+    SGRouteSolution *sol;
+    SGRouteSolution *fallback;
+#ifdef SG_UNDO_VERIFY
+    SGRouteSolution *verify_backup;
+#endif
+    uint64_t stamp;
+    uint64_t saved_ic_writes;
+    uint32_t depth_idx;
+    uint32_t flags;
+    uint32_t veh_entry_mark;
+    size_t   buf_mark;
+    size_t   base_mark;
+    size_t   base_off;
+    size_t   base_bytes;
+    uint32_t saved_num_assigned;
+    uint32_t saved_num_unassigned;
+    uint32_t saved_vehicles_used;
+    double   saved_total_distance;
+    double   saved_violations[SG_PENALTY_COUNT];
+    uint8_t  active;
+} SGUndoTx;
+
 static inline void sg_route_generation_bump(SGRouteSolution *sol, uint32_t v) {
     if (sol->route_generation) sol->route_generation[v]++;
 }
@@ -609,6 +726,9 @@ struct SGContext {
 
     /* Solver-owned bounded pool of reusable solution arenas */
     SGSolutionPool sol_pool;
+
+    /* Solver-owned bounded dirty-route transactional undo log */
+    SGUndoLog undo;
 
     /* Pre-allocated scratch buffers (valid between sg_scratch_init/free) */
     SGScratchBuffers scratch;
@@ -1247,6 +1367,18 @@ int sg_route_solution_is_better(const void *candidate, const void *current_best,
 void sg_scratch_init(SGContext *ctx);
 void sg_scratch_free(SGContext *ctx);
 void sg_solution_pool_drain(SGContext *ctx);
+
+/* sg_undo.c */
+void sg_undo_log_free(SGContext *ctx);
+void sg_undo_log_reset_stats(SGContext *ctx);
+int  sg_undo_begin(SGContext *ctx, SGRouteSolution *sol, uint32_t flags, SGUndoTx *tx);
+int  sg_undo_touch_vehicle(SGContext *ctx, const SGRouteSolution *sol, SGUndoTx *tx,
+                           uint32_t vehicle_id);
+void sg_undo_commit(SGContext *ctx, SGUndoTx *tx);
+void sg_undo_rollback(SGContext *ctx, SGRouteSolution *sol, SGUndoTx *tx);
+int  sg_undo_solutions_equal(const SGContext *ctx, const SGRouteSolution *a,
+                             const SGRouteSolution *b, int check_gen_monotonic,
+                             char *diag, size_t diag_len);
 
 /* sg_cost.c */
 double sg_euclid(double ax, double ay, double bx, double by);
