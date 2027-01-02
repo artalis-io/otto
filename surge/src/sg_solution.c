@@ -927,11 +927,16 @@ ARStatus sg_route_solution_init(const SGContext *ctx, SGRouteSolution *sol) {
     sol->route_violations = (double *)sh_arena_calloc(sol->arena,
         (size_t)num_veh * SG_PENALTY_COUNT, sizeof(double));
 
-    /* Route generation counters (init to 1; cache entries start at 0 → guaranteed first miss) */
+    /* Route generation counters (unique non-zero IDs from ctx->next_route_gen;
+       cache entries start at 0 -> guaranteed first miss and zero cross-solution
+       collisions between sol, alt construction solutions, and rejected candidates). */
+    sol->route_gen_clock = &((SGContext *)ctx)->next_route_gen;
     sol->route_generation = (uint64_t *)sh_arena_alloc(sol->arena,
         (size_t)num_veh * sizeof(uint64_t));
     if (sol->route_generation) {
-        for (i = 0; i < num_veh; i++) sol->route_generation[i] = 1;
+        for (i = 0; i < num_veh; i++) {
+            sol->route_generation[i] = ++(*sol->route_gen_clock);
+        }
     }
 
     /* Verify all allocations succeeded */
@@ -1001,6 +1006,7 @@ static ARStatus sg_route_solution_init_for_copy(const SGContext *ctx, SGRouteSol
         memset(sol, 0, sizeof(*sol));
         return AR_STATUS_OUT_OF_MEMORY;
     }
+    sol->route_gen_clock = &((SGContext *)ctx)->next_route_gen;
 
     /* Allocate all arrays in EXACT same order as init (layout must match).
        Uses sh_arena_alloc — no zeroing, no init loops.
@@ -1200,6 +1206,7 @@ void *sg_route_solution_copy(const void *solution, void *user_ctx) {
 
         dst->arena->used = used;
         memcpy(dst->arena->buffer, src->arena->buffer, used);
+        dst->route_gen_clock = ctx ? &ctx->next_route_gen : NULL;
         dst->report_flex_waited = NULL;
         dst->base.num_assigned = src->base.num_assigned;
         dst->base.num_unassigned = src->base.num_unassigned;
@@ -1216,6 +1223,7 @@ void *sg_route_solution_copy(const void *solution, void *user_ctx) {
             free(dst);
             return NULL;
         }
+        dst->route_gen_clock = ctx ? &ctx->next_route_gen : NULL;
 
         dst->base.num_assigned = src->base.num_assigned;
         dst->base.num_unassigned = src->base.num_unassigned;

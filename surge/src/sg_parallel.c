@@ -79,6 +79,7 @@ static SGStatus sg_context_clone_init(SGContext *clone, const SGContext *src) {
     memset(&clone->scratch, 0, sizeof(SGScratchBuffers));
     memset(&clone->sol_pool, 0, sizeof(SGSolutionPool));
     memset(&clone->undo, 0, sizeof(SGUndoLog));
+    clone->next_route_gen = 0;
     clone->solution_arena_size = 0;
     atomic_store(&clone->cancel_requested, 0);
 
@@ -782,6 +783,9 @@ static SGStatus sg_solve_parallel_impl(SGContext *ctx, uint32_t num_threads) {
 
         ctx->final_solution = (SGRouteSolution *)sg_route_solution_copy(
             items[best_idx].clone.final_solution, ctx);
+        if (items[best_idx].clone.next_route_gen > ctx->next_route_gen) {
+            ctx->next_route_gen = items[best_idx].clone.next_route_gen;
+        }
 
         /* Aggregate stats: total iterations from all threads, solution from winner */
         ctx->stats = items[best_idx].clone.stats;
@@ -1064,6 +1068,9 @@ static SGStatus sg_solve_population_impl(SGContext *ctx, const SGPopulationConfi
                     }
                     global_best = (SGRouteSolution *)sg_route_solution_copy(
                         items[i].clone.final_solution, ctx);
+                    if (items[i].clone.next_route_gen > ctx->next_route_gen) {
+                        ctx->next_route_gen = items[i].clone.next_route_gen;
+                    }
                     status = items[i].result;
                 }
 

@@ -839,6 +839,7 @@ static SGStatus shadow_init(SGContext *ctx, SGContext *shadow) {
     memset(&shadow->scratch, 0, sizeof(shadow->scratch));
     memset(&shadow->sol_pool, 0, sizeof(shadow->sol_pool));
     memset(&shadow->undo, 0, sizeof(shadow->undo));
+    shadow->next_route_gen = 0;
     memset(&shadow->penalty, 0, sizeof(shadow->penalty));
     clear_error(shadow);
     /* No physical search is allowed to replace a supplied witness. Ordinary
@@ -1165,6 +1166,12 @@ sg_loading_v2_validate_plan(SGContext *ctx, uint32_t route_count, const SGPlanRo
         sg_route_solution_free(ctx->final_solution, NULL);
         ctx->final_solution = shadow.final_solution;
         shadow.final_solution = NULL;
+        if (ctx->final_solution) {
+            ctx->final_solution->route_gen_clock = &ctx->next_route_gen;
+            if (shadow.next_route_gen > ctx->next_route_gen) {
+                ctx->next_route_gen = shadow.next_route_gen;
+            }
+        }
         ctx->stats = shadow.stats;
         free(ctx->violations);
         ctx->violations = shadow.violations;

@@ -797,7 +797,14 @@ static void sg_undo_restore_veh_entry(const SGContext *ctx, SGRouteSolution *sol
         if (ic_touched && sol->route_generation[v] != e->route_generation) {
             uint64_t hi = (sol->route_generation[v] > e->route_generation)
                           ? sol->route_generation[v] : e->route_generation;
-            sol->route_generation[v] = hi + 1ULL;
+            if (sol->route_gen_clock) {
+                if (*sol->route_gen_clock < hi) {
+                    *sol->route_gen_clock = hi;
+                }
+                sol->route_generation[v] = ++(*sol->route_gen_clock);
+            } else {
+                sol->route_generation[v] = hi + 1ULL;
+            }
         } else {
             sol->route_generation[v] = e->route_generation;
         }
@@ -1182,7 +1189,14 @@ void sg_undo_rollback(SGContext *ctx, SGRouteSolution *sol, SGUndoTx *tx) {
                 if (sol->route_generation[v] != tx->fallback->route_generation[v]) {
                     uint64_t hi = (sol->route_generation[v] > tx->fallback->route_generation[v])
                                   ? sol->route_generation[v] : tx->fallback->route_generation[v];
-                    tx->fallback->route_generation[v] = hi + 1ULL;
+                    if (tx->fallback->route_gen_clock) {
+                        if (*tx->fallback->route_gen_clock < hi) {
+                            *tx->fallback->route_gen_clock = hi;
+                        }
+                        tx->fallback->route_generation[v] = ++(*tx->fallback->route_gen_clock);
+                    } else {
+                        tx->fallback->route_generation[v] = hi + 1ULL;
+                    }
                 }
             }
         }

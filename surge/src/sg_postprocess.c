@@ -170,6 +170,7 @@ static int sg_educate_2opt_intra(const SGContext *ctx, SGRouteSolution *sol, uin
             sol->total_distance += (new_dist - sol->route_distance[v]);
             sol->route_distance[v] = new_dist;
             sg_route_update_timing(ctx, sol, v);
+            sg_route_generation_bump(sol, v);
 
             if (heap_cand) free(candidate);
             return 1;
@@ -257,6 +258,7 @@ static int sg_educate_or_opt_intra(const SGContext *ctx, SGRouteSolution *sol, u
                 sol->total_distance += (new_dist - sol->route_distance[v]);
                 sol->route_distance[v] = new_dist;
                 sg_route_update_timing(ctx, sol, v);
+                sg_route_generation_bump(sol, v);
 
                 if (heap_buf) free(candidate);
                 return 1;
@@ -704,6 +706,8 @@ static int sg_route_try_2opt_star_once(const SGContext *ctx, SGRouteSolution *so
                         sg_route_recompute_compat_tracking(ctx, sol, va);
                         sg_route_recompute_compat_tracking(ctx, sol, vb);
                         sol->total_distance = new_total;
+                        sg_route_generation_bump(sol, va);
+                        sg_route_generation_bump(sol, vb);
                         sg_undo_commit((SGContext *)ctx, &tx);
                         improved = 1;
                         break;
@@ -988,6 +992,10 @@ static int sg_route_try_or_opt_once(const SGContext *ctx, SGRouteSolution *sol) 
                                 sol->vehicles_used = used;
                             }
 
+                            sg_route_generation_bump(sol, va);
+                            if (va != vb) {
+                                sg_route_generation_bump(sol, vb);
+                            }
                             sg_undo_commit((SGContext *)ctx, &tx);
                             improved = 1;
                             break;
@@ -1233,6 +1241,8 @@ static int sg_route_try_cross_exchange_once(const SGContext *ctx, SGRouteSolutio
                                 sol->route_distance[vb] = new_dist_b;
                                 sol->total_distance = new_total;
 
+                                sg_route_generation_bump(sol, va);
+                                sg_route_generation_bump(sol, vb);
                                 sg_undo_commit((SGContext *)ctx, &tx);
                                 improved = 1;
                                 break;
@@ -2745,6 +2755,7 @@ int sg_route_try_2opt_intra_once(const SGContext *ctx, SGRouteSolution *sol) {
                                           + sol->route_distance[v];
 
                     if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
+                        sg_route_generation_bump(sol, v);
                         sg_undo_commit((SGContext *)ctx, &tx);
                         improved = 1;
                         break;
@@ -2924,6 +2935,7 @@ int sg_route_try_pd_relocate_intra_once(const SGContext *ctx, SGRouteSolution *s
                                       + sol->route_distance[v];
 
                 if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
+                    sg_route_generation_bump(sol, v);
                     sg_undo_commit((SGContext *)ctx, &tx);
                     improved = 1;
                 } else {
@@ -3143,6 +3155,7 @@ int sg_route_try_pd_reorder_once(const SGContext *ctx, SGRouteSolution *sol) {
             }
 
             if (sg_route_solution_cost(sol, (void *)ctx) < before_cost - 1e-9) {
+                sg_route_generation_bump(sol, v);
                 sg_undo_commit((SGContext *)ctx, &tx);
                 improved = 1;
             } else {

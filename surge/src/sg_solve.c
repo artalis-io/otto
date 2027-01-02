@@ -95,9 +95,8 @@ static int sg_progress_forwarder(int64_t iteration, double best_cost,
     /* Adaptive penalty self-adjustment at segment boundaries */
     if (ctx->penalty.enabled && ctx->penalty.update) {
         ctx->penalty.update(&ctx->penalty);
-        /* Invalidate insertion cache: penalty weights changed → cached scores stale */
-        if (ctx->scratch.insertion_cache)
-            ctx->scratch.insertion_cache->penalty_gen++;
+        /* Invalidate insertion cache: penalty weights changed -> cached scores stale */
+        sg_insertion_cache_invalidate(ctx);
     }
 
     /* Build enriched progress stats */
@@ -784,6 +783,7 @@ static ARStatus sg_route_construct_initial_solution(SGContext *ctx, SGRouteSolut
     /* Try remaining strategies, keep lexicographic best */
     for (m = 1; m < SG_CONSTRUCT_COUNT && !sg_cancelled(ctx); m++) {
         SGRouteSolution alt;
+        sg_insertion_cache_invalidate(ctx);
         status = sg_route_solution_init(ctx, &alt);
         if (status == AR_STATUS_OK) {
             status = sg_construct_by_method(ctx, &alt, order[m]);
@@ -794,6 +794,7 @@ static ARStatus sg_route_construct_initial_solution(SGContext *ctx, SGRouteSolut
             }
         }
     }
+    sg_insertion_cache_invalidate(ctx);
 
     /* Post-construction route merging */
     sg_construct_try_merge_routes(ctx, sol);
@@ -1070,6 +1071,7 @@ static SGStatus sg_solve_route_model(SGContext *ctx) {
             double pen_dec = sg_tune_d(ctx, ctx->tune_params ? ctx->tune_params->pen_decrease : SG_TUNE_SENTINEL_D, 0.80);
             sg_penalty_init_progressive(&ctx->penalty, pen_ts, pen_te, pen_tol, pen_inc, pen_dec,
                                         cost_scale, p1_segs > 0 ? (uint32_t)p1_segs : 1);
+            sg_insertion_cache_invalidate(ctx);
         }
 
         sg_apply_tune_to_alns(ctx, &params);
@@ -1123,6 +1125,7 @@ skip_phase1:
 
     /* Disable penalty for postprocessing between phases (must be strict) */
     ctx->penalty.enabled = 0;
+    sg_insertion_cache_invalidate(ctx);
 
     /* ---- Ejection pulse: exploit Phase 1's loose routes to eliminate vehicles ---- */
     if (p1_best && !sg_time_budget_expired(&ctx->time_budget, sg_monotonic_seconds())) {
@@ -1156,6 +1159,7 @@ skip_phase1:
             double p15_inc = sg_tune_d(ctx, ctx->tune_params ? ctx->tune_params->pen_p15_increase : SG_TUNE_SENTINEL_D, 1.2);
             double p15_dec = sg_tune_d(ctx, ctx->tune_params ? ctx->tune_params->pen_p15_decrease : SG_TUNE_SENTINEL_D, 0.85);
             sg_penalty_init_adaptive(&ctx->penalty, p15_tgt, p15_tol, p15_inc, p15_dec, cost_scale);
+            sg_insertion_cache_invalidate(ctx);
         }
 
         {
@@ -1236,6 +1240,7 @@ skip_phase1:
                      sg_route_solution_cost(p1_best, ctx),
                      p1_best->vehicles_used, p1_best->base.num_unassigned);
         ctx->penalty.enabled = 0;
+        sg_insertion_cache_invalidate(ctx);
     }
 skip_phase15:
     /* ---- Phase 2: Distance polishing ---- */
@@ -1250,6 +1255,7 @@ skip_phase15:
         /* Phase 2 runs strict (no infeasible exploration) — penalty hurts distance
            quality without meaningful vehicle reduction at this stage. */
         ctx->penalty.enabled = 0;
+        sg_insertion_cache_invalidate(ctx);
 
         ar_alns_params_default(&params);
         params.max_iterations = phase2_iters;
